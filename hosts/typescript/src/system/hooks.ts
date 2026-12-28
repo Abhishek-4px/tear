@@ -38,6 +38,7 @@ import { installIntlWatchHooks, rawReflectApply, rawWeakMapDelete, rawWeakMapGet
 import { RUNTIME, withoutCacheBuster } from "./thrown.ts";
 import { normalizeSignal } from "./signals.ts";
 import { capturedDetLibPath, hideShmEnv, isRing1Active, restoreShmEnv, tearShm } from "./tear-shm.ts";
+import { TearBunClientWebSocket, TearClientWebSocket } from "../js/ws.ts";
 import { captureContext, isGateBypassed, withoutGate } from "../builtins/async-boundary.ts";
 import {
   clearVirtualFsWatchers,
@@ -1803,6 +1804,17 @@ function install(s: HookState): Saved[] {
       return Reflect.construct(RawWebSocket, protocols === undefined ? [url] : [url, protocols], targetCtor);
     } as unknown as typeof WebSocket;
     Object.defineProperty(TearWebSocket, "prototype", { value: RawWebSocket.prototype, writable: false });
+    Object.defineProperty(TearWebSocket, Symbol.hasInstance, {
+      value(this: unknown, value: unknown): boolean {
+        if (Function.prototype[Symbol.hasInstance].call(this, value)) return true;
+        if (this !== TearWebSocket || typeof value !== "object" || value === null) return false;
+        if (value === TearBunClientWebSocket.prototype) return false;
+        for (let p = Object.getPrototypeOf(value); p !== null; p = Object.getPrototypeOf(p)) {
+          if (p === TearClientWebSocket.prototype) return true;
+        }
+        return false;
+      },
+    });
     set(RawWebSocket.prototype, "constructor", TearWebSocket);
     for (const [k, v] of Object.entries({ CONNECTING: 0, OPEN: 1, CLOSING: 2, CLOSED: 3 })) {
       Object.defineProperty(TearWebSocket, k, { value: v, enumerable: true });

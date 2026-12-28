@@ -239,6 +239,7 @@ describe("a js({ engine: \"node\" }) host process", () => {
     expect(init.result).toEqual({
       initialBinaryType: realNode.initialBinaryType,
       earlyError: realNode.earlyError,
+      isWebSocket: true,
     });
     const openMsg = init.out[0] as Message;
     okay(await h.deliver({ conn: openMsg.conn, from: "server", to: "solo", kind: "ws-accept", protocol: null }));

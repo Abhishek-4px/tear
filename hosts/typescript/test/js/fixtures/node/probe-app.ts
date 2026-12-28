@@ -162,7 +162,7 @@ export function create(ctx: { dataDir: string; urls: Readonly<Record<string, str
           log.push(["other", typeof data]);
         }
       });
-      return { initialBinaryType, earlyError };
+      return { initialBinaryType, earlyError, isWebSocket: g instanceof WebSocket };
     },
     "ws global mode": () => {
       const gAb = new WebSocket(`${ctx.urls["server"]!.replace(/^http/, "ws")}/ab`);

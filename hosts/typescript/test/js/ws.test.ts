@@ -338,6 +338,50 @@ describe("the client WebSocket", () => {
     }
   });
 
+  test("an in-band client socket is instanceof the global WebSocket on both engines", async () => {
+    for (const engine of ["node", "bun"] as const) {
+      const h = track(
+        drive(
+          js<null, { kind: string }>({
+            runtime: builtins(),
+            engine,
+            start: () => null,
+            act: () => {
+              const socket = new WebSocket("ws://server.tear.test/x");
+              class Sub extends WebSocket {}
+              const throwing = new Proxy(
+                {},
+                {
+                  has: () => {
+                    throw new Error("has");
+                  },
+                },
+              );
+              const values: unknown[] = [
+                new Proxy({}, { has: () => true }),
+                throwing,
+                new Proxy(socket, { getPrototypeOf: () => null }),
+                Object.getPrototypeOf(socket),
+                { [Symbol.for("tear.ws.client")]: true },
+              ];
+              return [
+                (socket as unknown) instanceof WebSocket,
+                (socket as unknown) instanceof Sub,
+                ({} as unknown) instanceof WebSocket,
+                (null as unknown) instanceof WebSocket,
+                ...values.map((v) => v instanceof WebSocket),
+              ];
+            },
+          }),
+          "client",
+        ),
+      );
+      ok(await h.open());
+      expect(ok(await h.act({ kind: "connect" })).result).toEqual([true, false, false, false, false, false, false, false, false]);
+      await h.close();
+    }
+  });
+
   test("terminate() is on Bun's global WebSocket only, and closes it with 1006 after the call returns", async () => {
     for (const engine of ["node", "bun"] as const) {
       for (const state of ["connecting", "open"] as const) {
