@@ -2238,12 +2238,29 @@
   for (const [k, v] of Object.entries(XHR_STATES)) { define(TearXHR, k, v); define(TearXHR.prototype, k, v); }
   W.XMLHttpRequest = TearXHR;
 
+  /** Whether Chromium takes a Content-Type for an event stream: the last type counts, with no charset or utf-8. */
+  function isEventStream(header) {
+    let type = "", charset = "";
+    // Cut at commas, then at semicolons, but not inside quotes.
+    for (const value of header.match(/(?:"(?:\\.|[^"\\])*(?:"|$)|[^,"])+/g) || []) {
+      const own = value.trim().split(/[ \t;(]/, 1)[0].toLowerCase(); let found;
+      if (!own.includes("/") || own === "*/*") continue;
+      for (const [, name, quoted, plain] of value.matchAll(/;[ \t]*([^;=]*)(?:=[ \t]*(?:"((?:\\.|[^"\\])*)(?:"[^;]*|$)|([^;]*)))?/g)) {
+        // The first charset counts. One with nothing after the `=` is no charset, but `""` is.
+        if (name.toLowerCase() === "charset" && found === undefined) found = quoted === undefined ? (plain || "").trim() || undefined : quoted.replace(/\\(.)/g, "$1").trim();
+      }
+      // The same type again keeps the charset it had.
+      charset = found === undefined && own === type ? charset : found || ""; type = own;
+    }
+    return type === "text/event-stream" && (charset === "" || charset.toLowerCase() === "utf-8");
+  }
+
   class TearEventSource extends EventTarget {
     constructor(url, opts) {
       super(); this.url = new RealURL(String(url), W.location.href).href; this.readyState = 0;
       this.withCredentials = Boolean(opts && opts.withCredentials);
       this.onopen = null; this.onmessage = null; this.onerror = null;
-      this._buf = ""; this._lastId = ""; this._retry = 3000; this._conn = null; this._tm = null; this._dec = new TextDecoder();
+      this._lastId = ""; this._retry = 3000; this._conn = null; this._tm = null;
       this._route = routeOf(this.url);
       if (this._route === null) {
         escape("EventSource", this.url); this.readyState = 2;
@@ -2254,15 +2271,16 @@
     }
     _connect() {
       if (this.readyState === 2) return;
-      this._dec = new TextDecoder();
+      this._dec = new TextDecoder(); this._buf = ""; this._cr = false;
+      this._data = []; this._type = ""; this._nextId = this._lastId;
       const headers = { accept: "text/event-stream" }; if (this._lastId) headers["last-event-id"] = this._lastId;
       this._conn = openConn(this._route.name, { kind: "request", method: "GET", url: this.url, headers, body: null }, {
         waiting: () => this.readyState === 0,
         deliver: (m) => {
           if (this.readyState === 2) return;
           if (m.kind === "response") {
-            const ct = (Array.isArray(m.headers) ? m.headers : Object.entries(m.headers || {})).find(([k]) => k.toLowerCase() === "content-type")?.[1] || "";
-            if (m.status !== 200 || !String(ct).toLowerCase().includes("text/event-stream")) { this._fail(); return; }
+            const type = (Array.isArray(m.headers) ? m.headers : Object.entries(m.headers || {})).filter(([k]) => k.toLowerCase() === "content-type").map(([, v]) => v).join(", ");
+            if (m.status !== 200 || !isEventStream(type)) { this._fail(); return; }
             this.readyState = 1; fire(this, new Event("open"));
             if (m.body && (m.body.text || m.body.bytes)) this._feed(this._dec.decode(bytesOf(m.body), { stream: true }));
             if (!m.stream) this._reconnect();
@@ -2272,27 +2290,30 @@
       });
     }
     _feed(s) {
-      this._buf += s.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
-      while (this.readyState === 1 && this._buf.includes("\n\n")) {
-        const i = this._buf.indexOf("\n\n"), block = this._buf.slice(0, i); this._buf = this._buf.slice(i + 2);
-        let evType = "message", data = [], pendingId = null;
-        for (const line of block.split("\n")) {
-          if (!line || line.startsWith(":")) continue;
-          const c = line.indexOf(":"), f = c < 0 ? line : line.slice(0, c), v = c < 0 ? "" : line.slice(c + 1).replace(/^ /, "");
-          if (f === "data") data.push(v); else if (f === "event") evType = v;
-          else if (f === "id" && !v.includes("\0")) pendingId = v;
-          else if (f === "retry" && /^\d+$/.test(v)) this._retry = Number(v);
-        }
-        if (pendingId !== null) this._lastId = pendingId;
-        if (data.length > 0) {
-          fire(this, new MessageEvent(evType, { data: data.join("\n"), lastEventId: this._lastId, origin: new RealURL(this.url).origin }));
-        }
+      if (s === "") return;
+      if (this._cr && s[0] === "\n") s = s.slice(1); // The rest of a CRLF cut between two chunks.
+      this._cr = s.endsWith("\r");
+      this._buf += s.replace(/\r\n?/g, "\n");
+      for (let i; this.readyState === 1 && (i = this._buf.indexOf("\n")) >= 0; ) {
+        const line = this._buf.slice(0, i); this._buf = this._buf.slice(i + 1);
+        if (line === "") this._dispatch(); else this._field(line);
       }
+    }
+    _field(line) {
+      const c = line.indexOf(":"), f = c < 0 ? line : line.slice(0, c), v = c < 0 ? "" : line.slice(c + 1).replace(/^ /, "");
+      if (f === "data") this._data.push(v); else if (f === "event") this._type = v;
+      else if (f === "id" && !v.includes("\0")) this._nextId = v;
+      else if (f === "retry" && /^\d+$/.test(v)) this._retry = Number(v);
+    }
+    _dispatch() {
+      const data = this._data, type = this._type || "message";
+      this._data = []; this._type = ""; this._lastId = this._nextId;
+      if (data.length > 0) fire(this, new MessageEvent(type, { data: data.join("\n"), lastEventId: this._lastId, origin: new RealURL(this.url).origin }));
     }
     _reconnect() {
       if (this._conn !== null) { conns.delete(this._conn); this._conn = null; }
       if (this.readyState === 2) return;
-      this._buf = ""; this.readyState = 0; fire(this, new Event("error"));
+      this.readyState = 0; fire(this, new Event("error"));
       if (this.readyState !== 2) this._tm = W.setTimeout(() => { this._tm = null; this._connect(); }, this._retry);
     }
     _fail() { if (this._conn !== null) { conns.delete(this._conn); this._conn = null; } this.readyState = 2; fire(this, new Event("error")); }
