@@ -50,15 +50,19 @@ function isBufferSource(data: unknown): data is ArrayBufferLike | ArrayBufferVie
   return data instanceof ArrayBuffer || data instanceof SharedArrayBuffer || ArrayBuffer.isView(data);
 }
 
+/** The bytes `ws` sends for `data`: `Buffer.from` throws a TypeError for an object, where the WebSocket API stringifies it. */
+function wsBytes(data: unknown): Buffer {
+  if (typeof data === "number") data = String(data);
+  if (!data) return Buffer.alloc(0);
+  if (typeof data === "string") return Buffer.from(data, "utf8");
+  if (data instanceof ArrayBuffer || data instanceof SharedArrayBuffer) return Buffer.from(data);
+  if (ArrayBuffer.isView(data)) return Buffer.from(data.buffer, data.byteOffset, data.byteLength);
+  return Buffer.from(data as number[]);
+}
+
 function controlBody(data: unknown): Body | undefined {
   if (data === undefined || data === null) return undefined;
-  if (typeof data === "number") data = String(data);
-  let bytes: Buffer;
-  if (typeof data === "string") bytes = Buffer.from(data, "utf-8");
-  else if (data instanceof ArrayBuffer || data instanceof SharedArrayBuffer) bytes = Buffer.from(data);
-  else if (ArrayBuffer.isView(data)) bytes = Buffer.from(data.buffer, data.byteOffset, data.byteLength);
-  // As `ws` does: `Buffer.from` throws a TypeError for a value that isn't string or buffer data.
-  else bytes = Buffer.from(data as Uint8Array);
+  const bytes = wsBytes(data);
   if (bytes.length > 125) throw new RangeError("The data size must not be greater than 125 bytes");
   return { bytes: bytes.toString("base64") };
 }
@@ -70,6 +74,17 @@ export function frameBody(data: unknown): Body {
   if (ArrayBuffer.isView(data)) return { bytes: Buffer.from(data.buffer, data.byteOffset, data.byteLength).toString("base64") };
   if (data instanceof Blob) throw new TypeError("tear: Blob frames aren't supported in-band; send a string or bytes");
   return { text: String(data) };
+}
+
+/** The frame `ws` sends for `send(data, opts)`. */
+function wsFrame(data: unknown, opts: object | null): Frame {
+  if (data instanceof Blob) return data as unknown as Frame; // refused by frameBody
+  const isText = typeof data === "string" || typeof data === "number";
+  // As in ws, a `binary` that is there counts by its truthiness, `undefined` included.
+  const { binary } = { binary: !isText as unknown, ...opts };
+  if (isText && !binary) return String(data);
+  const bytes = wsBytes(data);
+  return binary ? bytes : bytes.toString("utf8");
 }
 
 function frameSize(body: Body): number {
@@ -733,17 +748,10 @@ export class WsSocket extends EventEmitter {
 
   send(data: Frame, opts?: unknown, cb?: (err?: Error) => void): void {
     const done = typeof opts === "function" ? (opts as (err?: Error) => void) : cb;
+    this.refuseConnecting();
+    // ws converts the data before it looks whether the socket is still open, so bad data always throws.
+    const frame = wsFrame(data, typeof opts === "object" ? opts : null);
     if (!this.checkSendState(done)) return;
-    const binary = typeof opts === "object" && opts !== null ? (opts as { binary?: boolean }).binary : undefined;
-    let frame: Frame = data;
-    if (binary === false && typeof data !== "string") {
-      const buf = ArrayBuffer.isView(data)
-        ? Buffer.from(data.buffer, data.byteOffset, data.byteLength)
-        : Buffer.from(data);
-      frame = buf.toString("utf8");
-    } else if (binary === true && typeof data === "string") {
-      frame = Buffer.from(data, "utf8");
-    }
     this.inner.send(frame);
     if (done !== undefined) queueMicrotask(() => done());
   }
@@ -805,8 +813,11 @@ export class WsSocket extends EventEmitter {
     else this.on(type, wrapper);
   }
 
-  private checkSendState(done?: (err?: Error) => void): boolean {
+  private refuseConnecting(): void {
     if (this.readyState === CONNECTING) throw new Error("WebSocket is not open: readyState 0 (CONNECTING)");
+  }
+
+  private checkSendState(done?: (err?: Error) => void): boolean {
     if (this.readyState !== OPEN) {
       if (done !== undefined) {
         const state = this.readyState === CLOSING ? "readyState 2 (CLOSING)" : "readyState 3 (CLOSED)";
@@ -830,6 +841,8 @@ export class WsSocket extends EventEmitter {
           ? (mask as (err?: Error) => void)
           : cb;
     if (typeof data === "function") data = undefined;
+    this.refuseConnecting();
+    if (!(data instanceof Blob)) wsBytes(data); // throws for bad data on a closing socket too, as in send()
     if (!this.checkSendState(done)) return;
     const body = controlBody(data);
     if (this.inner[CONTROL] !== undefined) this.inner[CONTROL](kind, body);
