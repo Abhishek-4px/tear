@@ -27,6 +27,7 @@ export const CLOSED = 3;
 
 const CONTROL: unique symbol = Symbol("tear.ws.control");
 const TERMINATE: unique symbol = Symbol("tear.ws.terminate");
+const CLOSE: unique symbol = Symbol("tear.ws.close");
 const ABORTED: unique symbol = Symbol("tear.ws.aborted");
 const WS_LISTENER: unique symbol = Symbol("tear.ws.listener");
 const WS_FOR_ATTR: unique symbol = Symbol("tear.ws.forAttr");
@@ -143,11 +144,18 @@ function isWsDomEventType(type: string): type is WsDomEventType {
   return type === "open" || type === "message" || type === "error" || type === "close";
 }
 
-function validCloseCode(code: number | undefined): void {
-  if (code === undefined) return;
-  if (code !== 1000 && (code < 3000 || code > 4999)) {
-    throw new DOMException(`The close code must be 1000 or in 3000-4999, got ${code}`, "InvalidAccessError");
-  }
+/** Whether a close frame may carry `code`: what Bun's client and the `ws` package accept. */
+function wireCloseCode(code: number): boolean {
+  return (code >= 1000 && code <= 1014 && code !== 1004 && code !== 1005 && code !== 1006) || (code >= 3000 && code <= 4999);
+}
+
+/** WebIDL's `[Clamp] unsigned short`, which `WebSocket.close()` applies to its code: a half rounds to even. */
+function clampU16(value: unknown): number {
+  const n = Math.min(Math.max(+(value as number), 0), 65535);
+  if (Number.isNaN(n)) return 0;
+  const low = Math.floor(n);
+  const up = n - low > 0.5 || (n - low === 0.5 && low % 2 === 1);
+  return up ? low + 1 : low;
 }
 
 /** The WebSocket API's client side, in-band: a `ws-open` on construction. */
@@ -200,7 +208,28 @@ export class TearClientWebSocket extends EventTarget {
   }
 
   close(code?: number, reason?: string): void {
-    validCloseCode(code);
+    // The app may pass any value: the WebSocket API converts both.
+    const text = reason === undefined ? undefined : String(reason);
+    // A reason needs a code: without one, it goes out with 1000.
+    const wire = code !== undefined ? clampU16(code) : text ? 1000 : undefined;
+    if (wire !== undefined) this.checkCloseCode(wire);
+    const size = text === undefined ? 0 : Buffer.byteLength(text);
+    if (size > 123) throw this.longReason(size);
+    this[CLOSE](wire, text);
+  }
+
+  protected longReason(size: number): Error {
+    return new DOMException(`The close reason must not be greater than 123 UTF-8 bytes, got ${size}`, "SyntaxError");
+  }
+
+  protected checkCloseCode(code: number): void {
+    if (code !== 1000 && (code < 3000 || code > 4999)) {
+      throw new DOMException(`The close code must be 1000 or in 3000-4999, got ${code}`, "InvalidAccessError");
+    }
+  }
+
+  /** `close()` without the WebSocket API's checks: the `ws` package has its own. */
+  [CLOSE](code?: number, reason?: string): void {
     if (this.readyState === CLOSING || this.readyState === CLOSED) return;
     const node = this.port.node();
     if (this.readyState === CONNECTING) {
@@ -235,7 +264,7 @@ export class TearClientWebSocket extends EventTarget {
 
   /** A message from the server on this connection. */
   deliver(m: WireMessage): void {
-    if (this.readyState === CLOSED) return;
+    if (this.readyState === CLOSED || this[ABORTED]) return;
     switch (m.kind) {
       case "ws-accept":
         if (this.readyState !== CONNECTING) return;
@@ -296,6 +325,7 @@ export class TearClientWebSocket extends EventTarget {
     this.readyState = CLOSING;
     this.port.send({ conn: this.conn, from: node, to: this.to, kind: "reset", reason });
     queueMicrotask(() => {
+      if (this.readyState === CLOSED) return; // dropped: the trial ended
       this.readyState = CLOSED;
       if (connecting) this.fire(new Event("error"));
       this.fire(closeEvent(1006, "", false));
@@ -313,8 +343,19 @@ export class TearClientWebSocket extends EventTarget {
   }
 }
 
-/** Adds Bun's `terminate()`. */
+/** Adds Bun's `terminate()` and the close codes Bun takes besides the WebSocket API's. */
 export class TearBunClientWebSocket extends TearClientWebSocket {
+  protected override checkCloseCode(code: number): void {
+    if (!wireCloseCode(code)) {
+      throw new DOMException(`The close code must be in 1000-1014, except 1004-1006, or in 3000-4999, got ${code}`, "InvalidAccessError");
+    }
+  }
+
+  /** Bun throws a plain `SyntaxError`, not a `DOMException`. */
+  protected override longReason(size: number): Error {
+    return new SyntaxError(`The close reason must not be greater than 123 UTF-8 bytes. Received ${size} bytes.`);
+  }
+
   terminate(): void {
     this[TERMINATE]();
   }
@@ -373,6 +414,7 @@ export class TearServerWebSocket<Data = unknown> {
   readyState = OPEN;
   readonly remoteAddress = "127.0.0.1";
   binaryType: "nodebuffer" | "arraybuffer" | "uint8array" = "nodebuffer";
+  [ABORTED] = false; // terminated by the `ws` package's shim
 
   private readonly port: WsPort;
   readonly conn: string;
@@ -426,12 +468,34 @@ export class TearServerWebSocket<Data = unknown> {
     this.port.send({ conn: this.conn, from: this.port.node(), to: this.peer, kind: "ws-close", code: code ?? 1000, reason: reason ?? "" });
   }
 
+  /** The `ws` package's `close()`: without a code the frame is empty, which the peer reads as 1005. */
+  [CLOSE](code?: number, reason?: string): void {
+    this.close(code ?? 1005, reason);
+  }
+
   /** Closes abnormally: the client sees 1006. */
   terminate(): void {
     if (this.readyState === CLOSED) return;
     this.readyState = CLOSED;
     this.port.send({ conn: this.conn, from: this.port.node(), to: this.peer, kind: "reset", reason: "terminated" });
     this.finish(1006, "");
+  }
+
+  /** The `ws` package's `terminate()`: CLOSING until `close` fires, once the caller returns. */
+  [TERMINATE](): void {
+    if (this.readyState === CLOSED || this[ABORTED]) return;
+    this[ABORTED] = true;
+    this.readyState = CLOSING;
+    this.port.send({ conn: this.conn, from: this.port.node(), to: this.peer, kind: "reset", reason: "terminated" });
+    queueMicrotask(() => {
+      if (this.readyState === CLOSED) return; // dropped: the trial ended
+      this.readyState = CLOSED;
+      try {
+        this.finish(1006, "");
+      } catch (err) {
+        this.port.fail(err);
+      }
+    });
   }
 
   subscribe(topic: string): void {
@@ -504,7 +568,7 @@ export class TearServerWebSocket<Data = unknown> {
 
   /** A message from the client on this connection: runs the app's handler. */
   deliver(m: WireMessage): unknown {
-    if (this.readyState === CLOSED) return undefined;
+    if (this.readyState === CLOSED || this[ABORTED]) return undefined;
     switch (m.kind) {
       case "ws-message":
         if (this.readyState !== OPEN) return undefined;
@@ -566,10 +630,10 @@ export class WsSocket extends EventEmitter {
     readyState: number;
     send(d: Frame): unknown;
     close(code?: number, reason?: string): void;
-    terminate?(): void;
     ping?(data?: unknown): unknown;
     pong?(data?: unknown): unknown;
     [CONTROL]?(kind: "ws-ping" | "ws-pong", body?: Body): void;
+    [CLOSE]?(code?: number, reason?: string): void;
     [TERMINATE]?(): void;
   };
   private closePending = false; // ws stays CLOSING until close fires
@@ -685,12 +749,19 @@ export class WsSocket extends EventEmitter {
   }
 
   close(code?: number, reason?: string | Buffer): void {
-    this.inner.close(code, reason === undefined ? undefined : String(reason));
+    let text = "";
+    if (this.readyState === OPEN && code !== undefined) {
+      if (typeof code !== "number" || !wireCloseCode(code)) throw new TypeError("First argument must be a valid error code number");
+      if (reason !== undefined) text = String(reason);
+      if (Buffer.byteLength(text) > 123) throw new RangeError("The message must not be greater than 123 bytes");
+      code = Math.trunc(code); // ws writes it as a 16-bit integer
+    }
+    if (this.inner[CLOSE] !== undefined) this.inner[CLOSE](code, text);
+    else this.inner.close(code, text);
   }
 
   terminate(): void {
     if (this.inner[TERMINATE] !== undefined) this.inner[TERMINATE]();
-    else if (this.inner.terminate !== undefined) this.inner.terminate();
     else this.inner.close();
   }
 
