@@ -1732,7 +1732,10 @@ fn parse_http_response(bytes: &[u8]) -> Result<ParsedHttpReply, ParseHttpReplyEr
             return Err(ParseHttpReplyError::Malformed);
         }
         let (k, v) = line.split_once(':').ok_or(ParseHttpReplyError::Malformed)?;
-        let name = k.trim().to_ascii_lowercase();
+        if !is_http_token(k.as_bytes()) {
+            return Err(ParseHttpReplyError::Malformed);
+        }
+        let name = k.to_ascii_lowercase();
         let val = v.trim().to_owned();
         if name == "transfer-encoding" {
             for token in val.split(',') {
@@ -1786,8 +1789,12 @@ fn parse_http_response(bytes: &[u8]) -> Result<ParsedHttpReply, ParseHttpReplyEr
     })
 }
 
-fn is_http_token_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
+/// Whether `name` can name a header (RFC 9110 `token`): not empty, no whitespace.
+fn is_http_token(name: &[u8]) -> bool {
+    !name.is_empty()
+        && name
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(b))
 }
 
 fn has_bare_cr_lf(bytes: &[u8]) -> bool {
@@ -1844,7 +1851,7 @@ fn decode_chunked_body(buf: &[u8]) -> Option<DecodedChunkedBody> {
                 }
                 let colon = line.iter().position(|&b| b == b':')?;
                 let name = &line[..colon];
-                if name.is_empty() || !name.iter().all(|&b| is_http_token_byte(b)) {
+                if !is_http_token(name) {
                     return None;
                 }
                 trailers.push(std::str::from_utf8(name).ok()?.to_owned());
@@ -2615,6 +2622,11 @@ mod tests {
             b"HTTP/1.1  200 OK\r\n\r\n",
             b"HTTP/1.1 200 OK\nX-Test: 1\r\n\r\n",
             b"HTTP/1.1 200 OK\r\nBrokenHeader\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nX-Space : 1\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\n X-Fold: 1\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nX Y: 1\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\n: 1\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding : chunked\r\n\r\n",
             b"HTTP/1.1 200 OK\r\nX-Test: 1\nY-Test: 2\r\n\r\n",
         ];
         for raw in malformed {
