@@ -1473,9 +1473,19 @@
   let macRafSeq = 1, timerSeq = 1, hasObservers = false;
   const ownTimerOrder = { nextSeq: 1, heldRealms: new Set() };
   const timerRoots = topRoot === topWin ? [topWin] : [topRoot, topWin];
+  // Opaque-origin frames have no Navigation API, but `beforeunload` fires at the same point.
+  // It only ends batching: nothing tells when a mailto: link or stop() ends the navigation,
+  // so timers held until then could be stuck. Chromium skips it without a body, and
+  // document.open() removes the listener, so batch only while the parsed body is in place.
+  let parsedBody;
+  if (W.origin === "null") {
+    W.addEventListener("DOMContentLoaded", () => { if (parsedBody === undefined) parsedBody = W.document.body; });
+    W.addEventListener("beforeunload", (event) => { if (event.isTrusted) parsedBody = null; });
+  }
   const timerRealm = {
     heldTimers, release: releaseHeld, live: timerRealmIsLive, navigating: timerNavigationPending,
-    canBatch: () => isDetWorker || timerNavigation?.currentEntry != null,
+    canBatch: () => isDetWorker || timerNavigation?.currentEntry != null ||
+      (parsedBody != null && W.document.body === parsedBody),
   };
   let heldOrder = null;
   const timerNavigation = W.navigation;
@@ -1640,7 +1650,7 @@
     const timer = readyHeldTimer(targetMs);
     if (timer === null) return false;
     const { realm, due } = timer;
-    // The Navigation API can be disabled, such as in an opaque-origin frame.
+    // Without a way to see the document leave, release one timer per evaluation.
     if (realm.canBatch()) {
       const other = oldestHeldTimer(realm);
       let count = 0;
@@ -1673,7 +1683,7 @@
         addReaderListener.call(reader, "loadend", (event) => {
           // The previous timer's microtasks can cancel the next timer or navigate.
           const timer = readyHeldTimer(targetMs);
-          if (timer?.realm === realm && timer.due === due) {
+          if (timer?.realm === realm && timer.due === due && realm.canBatch()) {
             realm.release(timer, targetMs);
           } else {
             stopTimerBatch.call(event);
