@@ -1523,27 +1523,28 @@
     W.addEventListener("beforeunload", (event) => { if (event.isTrusted) parsedBody = null; });
   }
   const timerRealm = {
-    heldTimers, release: releaseHeld, live: timerRealmIsLive, navigating: timerNavigationPending,
+    heldTimers, release: releaseHeld, live: timerRealmIsLive, navigating: timerNavigationPending, url: () => W.location.href,
     canBatch: () => isDetWorker || timerNavigation?.currentEntry != null ||
       (parsedBody != null && W.document.body === parsedBody),
   };
   let heldOrder = null;
   const timerNavigation = W.navigation;
-  let departingNavigation = null;
+  let departingNavigation = null, departures = 0;
   // Other schemes, such as mailto:, normally leave the document in place, and no event says so.
   const replacesDocument = /^(https?|blob|data|about|file):/;
   timerNavigation?.addEventListener("navigate", (event) => {
     if (event.isTrusted && !event.destination.sameDocument && event.downloadRequest === null &&
-        replacesDocument.test(event.destination.url)) departingNavigation = event;
+        replacesDocument.test(event.destination.url)) { departingNavigation = event; departures += 1; }
   });
   const endTimerNavigation = (event) => { if (event.isTrusted) departingNavigation = null; };
   timerNavigation?.addEventListener("navigateerror", endTimerNavigation);
   timerNavigation?.addEventListener("navigatesuccess", endTimerNavigation);
+  // The id of the navigation that may replace this document, or false.
   function timerNavigationPending() {
     if (departingNavigation !== null && !departingNavigation.defaultPrevented &&
-        !departingNavigation.signal.aborted && timerNavigation.transition === null) return true;
+        !departingNavigation.signal.aborted && timerNavigation.transition === null) return `${DOC}/${departures}`;
     // Same-origin frames and worker iframes leave with their ancestors.
-    try { return W.parent !== W && W.parent.__tear?.timerNavigationPending() === true; } catch { return false; }
+    try { return W.parent !== W && (W.parent.__tear?.timerNavigationPending() ?? false); } catch { return false; }
   }
   function cancelTimerNavigation(url) {
     // Chromium can abort a request (for example on HTTP 204) without sending
@@ -1688,10 +1689,11 @@
   function flushHeld(targetMs) {
     allowedMs = targetMs; inAct = false;
     const timer = readyHeldTimer(targetMs);
-    if (timer === null) return false;
+    if (timer === null) return moreHeld(targetMs);
     const { realm, due } = timer;
     // Without a way to see the document leave, release one timer per evaluation.
-    if (realm.canBatch()) {
+    const canBatch = realm.canBatch();
+    if (canBatch) {
       const other = oldestHeldTimer(realm);
       let count = 0;
       for (const held of realm.heldTimers.values()) {
@@ -1700,7 +1702,17 @@
       if (count > 1) return flushHeldBatch(realm, due, count, targetMs);
     }
     realm.release(timer, targetMs);
-    return readyHeldTimer(targetMs) !== null;
+    // The callback runs in a microtask. An empty batch answers after it, so a navigation it starts counts.
+    return canBatch ? flushHeldBatch(realm, due, 0, targetMs) : moreHeld(targetMs);
+  }
+
+  // Whether a due timer is still held. A pending navigation is reported even when no timer is due,
+  // because its outcome decides how the next ones run. `holding` is the document of the due timer.
+  function moreHeld(targetMs) {
+    const timer = oldestHeldTimer();
+    const due = timer !== null && timer.due <= targetMs;
+    const navigation = due ? timer.realm.navigating() : timerNavigationPending();
+    return navigation ? { navigation, holding: due ? timer.realm.url() : null } : due;
   }
 
   function readyHeldTimer(targetMs) {
@@ -1727,11 +1739,11 @@
             realm.release(timer, targetMs);
           } else {
             stopTimerBatch.call(event);
-            resolve(timer !== null);
+            resolve(moreHeld(targetMs));
           }
         });
       }
-      addReaderListener.call(reader, "loadend", () => resolve(readyHeldTimer(targetMs) !== null));
+      addReaderListener.call(reader, "loadend", () => resolve(moreHeld(targetMs)));
       readTimerBatch.call(reader, emptyTimerBlob);
     });
   }
