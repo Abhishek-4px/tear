@@ -1,6 +1,7 @@
 /** WebSockets in-band (plan §7.4, §14.2): the client `WebSocket`, `Bun.serve`'s handlers, and the `ws` shim. */
 import { afterEach, describe, expect, test } from "bun:test";
 import http from "node:http";
+import { constants } from "node:os";
 import { Readable } from "node:stream";
 import { js } from "../../src/js/index.ts";
 import { CLOSED, CLOSING, OPEN, TearBunClientWebSocket, TearClientWebSocket, TearServerWebSocket, Topics, WsServer, WsSocket, wsModule } from "../../src/js/ws.ts";
@@ -150,6 +151,47 @@ describe("the client WebSocket", () => {
     ok(await h.deliver(ws.reset("client/0", "server", "client", "server refused the upgrade")));
     expect(ok(await h.settle()).result).toEqual({ inFlight: 0 });
     expect(ok(await h.act({ kind: "log" })).result).toEqual([["error"], ["close", 1006, "", false, 3]]);
+  });
+
+  // What Bun 1.4.4's own WebSocket puts on its error event. Node 26's has an empty message.
+  for (const [what, answer, reason, code] of [
+    ["a response", { kind: "response", status: 401, headers: {}, body: { text: "no" } }, "Expected 101 status code: 401", undefined],
+    ["a reset", { kind: "reset", reason: "cut" }, "Connection ended", "ECONNRESET"],
+    ["nothing serving", { kind: "reset", reason: "server isn't serving", refused: true }, "Failed to connect", "ECONNREFUSED"],
+  ] as const) {
+    test(`Bun's global says why ${what} refused the connection`, async () => {
+      const log: unknown[] = [];
+      const act = () => {
+        const socket = new WebSocket("ws://server.tear.test");
+        socket.onerror = (e) => {
+          const { message, error } = e as ErrorEvent;
+          log.push([message, (error as Error).message, (error as { code?: string }).code, socket.readyState]);
+        };
+        socket.onclose = (e) => log.push([e.code, e.reason, e.wasClean]);
+      };
+      const h = track(drive(js<null, null>({ engine: "bun", runtime: builtins(), start: () => null, act }), "client"));
+      ok(await h.open());
+      ok(await h.act(null));
+      ok(await h.deliver({ conn: "client/0", from: "server", to: "client", ...answer } as Message));
+      const message = `WebSocket connection to 'ws://server.tear.test/' failed: ${reason}`;
+      expect(log).toEqual([[message, message, code, CLOSED], [1006, "", false]]);
+    });
+  }
+
+  test("Bun's reason leaves the URL's login out, but the socket's url keeps it", async () => {
+    const log: unknown[] = [];
+    const act = (_app: null, url: string) => {
+      const socket = new WebSocket(url);
+      socket.onerror = (e) => log.push([(e as ErrorEvent).message, ((e as ErrorEvent).error as Error).message, socket.url]);
+    };
+    const h = track(drive(js<null, string>({ engine: "bun", runtime: builtins(), start: () => null, act }), "client"));
+    ok(await h.open());
+    for (const [i, login] of ["user:pass@", "user@", ":pass@", "bob:s%40c@"].entries()) {
+      ok(await h.act(`ws://${login}server.tear.test/room?u=a:b@c`));
+      ok(await h.deliver({ conn: `client/${i}`, from: "server", to: "client", kind: "response", status: 401, headers: {}, body: { text: "no" } }));
+      const message = "WebSocket connection to 'ws://server.tear.test/room?u=a:b@c' failed: Expected 101 status code: 401";
+      expect(log.pop()).toEqual([message, message, `ws://${login}server.tear.test/room?u=a:b@c`]);
+    }
   });
 
   test("closing while connecting resets the connection", async () => {
@@ -700,11 +742,60 @@ describe("Bun.serve's websocket handlers", () => {
     expect((ok(await h.act({ kind: "log" })).result as unknown[]).at(-1)).toEqual(["close", "ann", 1006, ""]);
   });
 
-  test("a fetch handler that answers instead of upgrading refuses the connection with a reset", async () => {
+  test("a fetch handler that answers instead of upgrading refuses the connection with its response", async () => {
     const h = server({ refuse: true });
     ok(await h.open());
     const r = ok(await h.deliver(ws.open("a/0", "a", "server", "ws://server.tear.test/room")));
-    expect(json(r.out)).toEqual([{ conn: "a/0", from: "server", to: "a", kind: "reset", reason: "server refused the upgrade (403)" }]);
+    expect(json(r.out)).toEqual([{ conn: "a/0", from: "server", to: "a", kind: "response", status: 403, headers: {}, body: { text: "no" } }]);
+  });
+
+  // Each status is what the real server answers.
+  for (const [what, serve, status] of [
+    ["a handler that throws", () => Bun.serve({ websocket: { message() {} }, fetch: () => { throw new Error("boom"); } }), 500],
+    ["an error handler", () => Bun.serve({ websocket: { message() {} }, fetch: () => { throw new Error("boom"); }, error: () => new Response("x", { status: 418 }) }), 418],
+    ["Bun.serve without websocket handlers", () => Bun.serve({ fetch: () => new Response("no", { status: 404 }) }), 404],
+    ["upgrade() without websocket handlers", () => Bun.serve({ fetch: (req, s) => (s.upgrade(req, {} as never), new Response("x")) }), 500],
+    ["a node:http server with no upgrade listener", () => http.createServer((_q, res) => void res.writeHead(401).end()).listen(8080), 401],
+    ["a WebSocketServer on another path", () => new WsServer({ port: 8080, path: "/other" }), 400],
+  ] as const) {
+    test(`${what} refuses the connection with a ${status}`, async () => {
+      const h = track(drive(js<null, null>({ runtime: builtins(), start: () => (serve(), null) }), "server"));
+      ok(await h.open());
+      const r = ok(await h.deliver(ws.open("a/0", "a", "server", "ws://server.tear.test/room")));
+      expect(r.out).toMatchObject([{ conn: "a/0", to: "a", kind: "response", status }]);
+    });
+  }
+
+  // What Bun 1.4.4 sends: the route's cookies once, and none on the 500 it answers by itself.
+  const set = "a=1; Path=/; SameSite=Lax";
+  const throws = () => { throw new Error("boom"); };
+  for (const [what, answer, error, status, cookies] of [
+    ["answers", () => new Response("no", { status: 401 }), undefined, 401, [set]],
+    ["answers with a cookie of its own", () => new Response("no", { status: 401, headers: { "set-cookie": "own=1" } }), undefined, 401, ["own=1", set]],
+    ["throws, with an error handler", throws, () => new Response("x", { status: 418 }), 418, [set]],
+    ["throws, with an error handler that sets one", throws, () => new Response("x", { status: 418, headers: { "set-cookie": "own=1" } }), 418, ["own=1", set]],
+    ["throws, with no error handler", throws, undefined, 500, []],
+    ["throws, with an error handler that throws", throws, throws, 500, []],
+  ] as const) {
+    test(`a route that sets a cookie and ${what} refuses the connection with ${cookies.length} set-cookie`, async () => {
+      const serve = () => {
+        const route = (req: Bun.BunRequest) => (req.cookies.set("a", "1"), answer());
+        Bun.serve({ websocket: { message() {} }, routes: { "/room": route }, error });
+        return null;
+      };
+      const h = track(drive(js<null, null>({ runtime: builtins(), start: serve }), "server"));
+      ok(await h.open());
+      const r = ok(await h.deliver(ws.open("a/0", "a", "server", "ws://server.tear.test/room")));
+      expect(r.out).toMatchObject([{ kind: "response", status }]);
+      expect([(r.out[0] as { headers: Record<string, unknown> }).headers["set-cookie"] ?? []].flat()).toEqual([...cookies]);
+    });
+  }
+
+  test("a node with nothing serving refuses the connection as a closed port does", async () => {
+    const h = track(drive(js<null, null>({ runtime: builtins(), start: () => null }), "server"));
+    ok(await h.open());
+    const r = ok(await h.deliver(ws.open("a/0", "a", "server", "ws://server.tear.test/room")));
+    expect(r.out).toMatchObject([{ conn: "a/0", to: "a", kind: "reset", refused: true }]);
   });
 
   test("Bun.serve ping/pong handlers get data, and ping()/pong() send frames", async () => {
@@ -1698,6 +1789,43 @@ describe("the ws package, shimmed", () => {
     ]);
   });
 
+  // What a real ws gives, on Node and on Bun.
+  for (const [what, answer, message, fields] of [
+    ["a response", { kind: "response", status: 403, headers: {}, body: { text: "no" } }, "Unexpected server response: 403", {}],
+    ["a streamed response", { kind: "response", status: 401, headers: {}, stream: true }, "Unexpected server response: 401", {}],
+    ["a reset", { kind: "reset", reason: "cut" }, "socket hang up", { code: "ECONNRESET" }],
+    [
+      "nothing serving",
+      { kind: "reset", reason: "server isn't serving", refused: true },
+      "connect ECONNREFUSED 127.0.0.1:80",
+      { code: "ECONNREFUSED", errno: -constants.errno.ECONNREFUSED, syscall: "connect", address: "127.0.0.1", port: 80 },
+    ],
+  ] as const) {
+    test(`a connection refused with ${what} fails with ws's error`, async () => {
+      const log: unknown[] = [];
+      const h = track(
+        drive(
+          js<null, null>({
+            runtime: builtins(),
+            start: () => null,
+            act: () => {
+              const sock = new WsSocket("ws://server.tear.test/nope");
+              sock.on("error", (e: Error) => log.push([e.message, { ...e }]));
+              sock.on("close", (c: number) => log.push(c));
+            },
+          }),
+          "client",
+        ),
+      );
+      ok(await h.open());
+      ok(await h.act(null));
+      const r = ok(await h.deliver({ conn: "client/0", from: "server", to: "client", ...answer } as Message));
+      expect(log).toEqual([[message, fields], 1006]);
+      // Nothing reads a streamed body, so it's cut.
+      expect(r.out).toMatchObject("stream" in answer ? [{ conn: "client/0", to: "server", kind: "reset" }] : []);
+    });
+  }
+
   test("WsSocket error and abnormal close deliver ErrorEvent and CloseEvent (wasClean: false)", async () => {
     const log: unknown[] = [];
     const h = track(
@@ -1731,8 +1859,8 @@ describe("the ws package, shimmed", () => {
     ok(await h.act({ kind: "connect" }));
     ok(await h.deliver(ws.reset("client/0", "server", "client", "refused")));
     expect(ok(await h.act({ kind: "log" })).result).toEqual([
-      ["ael:error", "error", true, true, "WebSocket connection failed"],
-      ["onerror", "error", true, true, "WebSocket connection failed"],
+      ["ael:error", "error", true, true, "socket hang up"],
+      ["onerror", "error", true, true, "socket hang up"],
       ["ael:close", 1006, "", false],
     ]);
   });
