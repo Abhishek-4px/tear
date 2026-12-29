@@ -154,6 +154,9 @@ const ACT_POLL_MS = 100;
 const ACT_STILL_MS = 1_500;
 const ACT_TIMEOUT_MS = 30_000;
 const REPORT_TIMEOUT_MS = 10_000;
+const CALL_TIMEOUT_MS = Number(process.env["TEAR_CALL_TIMEOUT_MS"]);
+/** Half of tear's call timeout (10 s unless set, at most a day), so a clock step that never ends is reported before tear gives up on the host. */
+const CLOCK_TIMEOUT_MS = (Number.isFinite(CALL_TIMEOUT_MS) && CALL_TIMEOUT_MS > 0 ? Math.min(CALL_TIMEOUT_MS, 86_400_000) : 10_000) / 2;
 const SETTLE_ROUNDS = 20;
 const GONE_WAIT_MS = 1_000;
 const NAVIGATION_WAIT_MS = 2_000;
@@ -170,6 +173,9 @@ type ShimGlobal = {
     deliver(r: unknown): Promise<Settled>;
     sync(tNs: string | null): void;
     pinned?(): string | null;
+    markClock(): void;
+    clockMoved(): boolean;
+    documentSettled(): boolean;
     state(from: number, fromTimer?: number, fromRaf?: number): PageState;
     setCeiling(ms: number, inAct: boolean): void;
     flushHeld(targetMs: number): MoreHeld | Promise<MoreHeld>;
@@ -231,6 +237,8 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
   private context: PwContext | null = null;
   private pageRef: Page | null = null;
   private cdp: CDPSession | null = null;
+  /** Settles once no virtual-time step is in flight. */
+  private clockStep: Promise<void> = Promise.resolve();
   private readonly popupCdps = new Map<Page, CDPSession>();
   private readonly popupInits = new Set<Promise<void>>();
   /** When the host first saw each pending navigation, by id. */
@@ -266,6 +274,8 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
   private routeSeq = 0;
   private routeChain: Promise<void> = Promise.resolve();
   private clockUnpinned: { virtualMs: number; rawMs: number } | null = null;
+  /** The time the windows were last pinned to. During a step it can be ahead of `virtualMs`. */
+  private pinnedNs: string | null = null;
   private subframeDocChains = new WeakMap<Frame, Promise<void>>();
   private readonly heldFrames = new Map<Frame, number>();
   private readonly frameNavGen = new Map<Frame, number>();
@@ -469,6 +479,7 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
     await cdp.send("Emulation.setTimezoneOverride", { timezoneId: "UTC" }).catch(() => {});
     await cdp.send("Emulation.setLocaleOverride", { locale: "en-US" }).catch(() => {});
     await cdp.send("Emulation.setHardwareConcurrencyOverride", { hardwareConcurrency: 2 }).catch(() => {});
+    await cdp.send("Page.enable").catch(() => {});
     await cdp.send("Animation.enable").catch(() => {});
     await cdp.send("Animation.setPlaybackRate", { playbackRate: 0 }).catch(() => {});
 
@@ -809,6 +820,7 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
     this.docSeq = 0;
     this.routeChain = Promise.resolve();
     this.clockUnpinned = null;
+    this.pinnedNs = null;
     this.subframeDocChains = new WeakMap();
     this.heldFrames.clear();
     this.navigatingSince.clear();
@@ -851,51 +863,84 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
     timeoutMs: number,
     tolerateError: boolean,
   ): Promise<void> {
-    let cleanup = () => {};
-    const done = new Promise<void>((resolve) => {
+    await this.popupsReady();
+    let ended = false;
+    let resumed = false;
+    // A window's new document pauses its clock again. If this step's window shares that clock, resume it.
+    // Playwright's "framenavigated" also fires for history.replaceState, which pauses nothing.
+    const resume = async (e: { frame: { parentId?: string } }) => {
+      if (e.frame.parentId !== undefined) return;
+      await cdp.send("Runtime.evaluate", { expression: "0" }); // An expiry already on its way arrives first.
+      if (ended) return;
+      resumed = true;
+      await cdp.send("Emulation.setVirtualTimePolicy", { policy });
+    };
+    const onNavigated = (e: { frame: { parentId?: string } }) => void resume(e).catch(() => {});
+    const others = [this.cdp, ...this.popupCdps.values()].filter((s): s is CDPSession => s !== null && s !== cdp);
+    const done = new Promise<void>((resolve, reject) => {
       const finish = () => {
         cleanup();
         resolve();
       };
-      const timer = setTimeout(finish, timeoutMs);
-      cleanup = () => {
+      const fail = (err: unknown) => {
+        cleanup();
+        reject(err);
+      };
+      const timer = setTimeout(() => {
+        if (budgetMs < 1) return finish(); // A pulse: the clock doesn't depend on it.
+        const popup = [...this.popupCdps].find(([, s]) => s === cdp)?.[0];
+        const who = cdp === this.cdp ? "the page" : `the popup ${popup?.url() ?? "(closed)"}`;
+        fail(new SystemFailure("defect", `browser(): the clock of ${who} didn't advance by ${budgetMs} ms in ${timeoutMs} ms`));
+      }, timeoutMs);
+      const cleanup = () => {
+        ended = true;
         clearTimeout(timer);
         cdp.off("Emulation.virtualTimeBudgetExpired", finish);
         cdp.off("close", finish);
+        for (const other of others) other.off("Page.frameNavigated", onNavigated);
       };
       cdp.on("Emulation.virtualTimeBudgetExpired", finish);
       cdp.on("close", finish);
+      for (const other of others) other.on("Page.frameNavigated", onNavigated);
+      cdp.send("Emulation.setVirtualTimePolicy", { policy, budget: budgetMs }).catch(tolerateError ? finish : fail);
     });
-    try {
-      await cdp.send("Emulation.setVirtualTimePolicy", {
-        policy,
-        budget: budgetMs,
-      });
-    } catch (err) {
-      cleanup();
-      if (tolerateError) return;
-      throw err;
-    }
+    this.clockStep = done.catch(() => {});
     await done;
+    // The step may have ended just before it was resumed.
+    if (resumed) await cdp.send("Emulation.setVirtualTimePolicy", { policy: "pause" }).catch(() => {});
   }
 
-  private async advanceBudget(budgetMs: number, policy: "advance" | "pauseIfNetworkFetchesPending" = "advance", timeoutMs = 2000): Promise<void> {
-    if (this.popupInits.size > 0) await Promise.all(Array.from(this.popupInits));
+  private async anyPopupLoading(): Promise<boolean> {
+    const settled = await Promise.all(Array.from(this.popupCdps.keys(), (popup) =>
+      this.inFrame(popup.mainFrame(), () => (globalThis as unknown as ShimGlobal).__tear?.documentSettled(), null)));
+    return settled.some((s) => s !== true);
+  }
+
+  private async popupsReady(): Promise<void> {
+    while (this.popupInits.size > 0) await Promise.all(Array.from(this.popupInits));
+  }
+
+  private async advanceBudget(budgetMs: number, policy: "advance" | "pauseIfNetworkFetchesPending" = "advance", timeoutMs = CLOCK_TIMEOUT_MS, pinNs: string | null = null): Promise<void> {
     const cdp = this.cdp;
     if (cdp === null || budgetMs <= 0) return;
     let remaining = budgetMs;
     while (remaining > 0) {
       const chunk = remaining > MAX_VIRTUAL_CHUNK_MS ? MAX_VIRTUAL_CHUNK_MS : remaining;
       remaining -= chunk;
-      const chunkTimeout = chunk > 1_000 ? Math.max(timeoutMs, 10_000) : timeoutMs;
-      const popups = Array.from(this.popupCdps.values());
-      if (popups.length === 0) {
-        await this.advanceOneCdp(cdp, chunk, policy, chunkTimeout, false);
-      } else {
-        await Promise.all([
-          this.advanceOneCdp(cdp, chunk, policy, chunkTimeout, false),
-          ...popups.map((pCdp) => this.advanceOneCdp(pCdp, chunk, policy, chunkTimeout, true)),
-        ]);
+      // A popup that opens during these steps starts with the next ones.
+      await this.popupsReady();
+      const popups = Array.from(this.popupCdps);
+      const isPulse = chunk < 1;
+      if (!isPulse) await Promise.all(popups.map(([popup]) => this.inFrame(popup.mainFrame(), () => (globalThis as unknown as ShimGlobal).__tear?.markClock(), null)));
+      // One at a time: a same-origin popup shares its opener's clock, and the first of two
+      // overlapping steps to finish pauses it, so the other never expires.
+      await this.advanceOneCdp(cdp, chunk, policy, timeoutMs, false);
+      // The popups' steps can also finish the page's async work, so every window must show the new time.
+      if (popups.length > 0 && remaining === 0 && pinNs !== null) await this.pinAllFrames(pinNs);
+      for (const [popup, pCdp] of popups) {
+        // Moving a shared clock again could run the timers of a popup that is still opening.
+        if (!isPulse && (await this.inFrame(popup.mainFrame(), () => (globalThis as unknown as ShimGlobal).__tear?.clockMoved(), null))) continue;
+        await this.advanceOneCdp(pCdp, chunk, policy, timeoutMs, true);
       }
     }
   }
@@ -929,6 +974,7 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
       return;
     }
     this.clockUnpinned = null;
+    this.pinnedNs = nsStr;
     await this.pageRef.evaluate((v: string) => (globalThis as unknown as ShimGlobal).__tearPinClock?.(v), nsStr).catch(() => {});
     for (const f of await this.otherFrames()) {
       await this.inFrame<void, string>(
@@ -984,6 +1030,17 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
   private async configurePopupPage(context: PwContext, popup: Page): Promise<void> {
     try {
       const pCdp = await context.newCDPSession(popup);
+      await pCdp.send("Emulation.setTimezoneOverride", { timezoneId: "UTC" }).catch(() => {});
+      await pCdp.send("Emulation.setLocaleOverride", { locale: "en-US" }).catch(() => {});
+      await pCdp.send("Emulation.setHardwareConcurrencyOverride", { hardwareConcurrency: 2 }).catch(() => {});
+      await pCdp.send("Page.enable").catch(() => {});
+      await pCdp.send("Animation.enable").catch(() => {});
+      await pCdp.send("Animation.setPlaybackRate", { playbackRate: 0 }).catch(() => {});
+      await this.clockStep; // Pausing a shared clock would cut the step short.
+      await pCdp.send("Emulation.setVirtualTimePolicy", {
+        policy: "pause",
+        initialVirtualTime: this.virtualMs / 1000,
+      }).catch(() => {});
       if (this.context !== context || popup.isClosed()) {
         await pCdp.detach().catch(() => {});
         return;
@@ -996,21 +1053,12 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
           void s.detach().catch(() => {});
         }
       });
-      await pCdp.send("Emulation.setTimezoneOverride", { timezoneId: "UTC" }).catch(() => {});
-      await pCdp.send("Emulation.setLocaleOverride", { locale: "en-US" }).catch(() => {});
-      await pCdp.send("Emulation.setHardwareConcurrencyOverride", { hardwareConcurrency: 2 }).catch(() => {});
-      await pCdp.send("Animation.enable").catch(() => {});
-      await pCdp.send("Animation.setPlaybackRate", { playbackRate: 0 }).catch(() => {});
-      await pCdp.send("Emulation.setVirtualTimePolicy", {
-        policy: "pause",
-        initialVirtualTime: this.virtualMs / 1000,
-      }).catch(() => {});
     } catch {}
     if (this.context !== context || popup.isClosed()) return;
     if (this.clockUnpinned !== null) {
       await popup.evaluate((b: number) => (globalThis as unknown as ShimGlobal).__tearPinClock?.(null, b), this.clockUnpinned.virtualMs).catch(() => {});
     } else {
-      const pinStr = (BigInt(Math.round(this.virtualMs)) * NS_PER_MS).toString();
+      const pinStr = this.pinnedNs ?? (BigInt(Math.round(this.virtualMs)) * NS_PER_MS).toString();
       await popup.evaluate((v: string) => (globalThis as unknown as ShimGlobal).__tearPinClock?.(v), pinStr).catch(() => {});
     }
   }
@@ -1057,11 +1105,14 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
       const stepDelta = Math.max(0, nextStopMs - this.virtualMs);
       if (stepDelta > 0) {
         lastZeroDeltaPulse = null;
+        // A popup that is still loading starts at this time, not the next stop's.
+        if (await this.anyPopupLoading()) await this.pulsePinned(BigInt(Math.round(this.virtualMs)) * NS_PER_MS);
         await this.pinAllFrames(null);
-        await this.advanceBudget(stepDelta);
+        const pinNs = (BigInt(Math.round(this.virtualMs + stepDelta)) * NS_PER_MS).toString();
+        await this.advanceBudget(stepDelta, "advance", CLOCK_TIMEOUT_MS, pinNs);
         this.virtualMs += stepDelta;
         this.virtualElapsedMs += stepDelta;
-        await this.pinAllFrames((BigInt(Math.round(this.virtualMs)) * NS_PER_MS).toString());
+        await this.pinAllFrames(pinNs);
       }
       await this.flushHeldAll(nextStopMs);
       const stopNs = BigInt(Math.round(this.virtualMs)) * NS_PER_MS;
@@ -1112,6 +1163,7 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
       }
     }
     await this.setCeilingAll(targetMs, false);
+    // No stop ends these steps, so windows keep the old time, and a page that loads meanwhile starts at it.
     let remaining = targetMs - this.virtualMs;
     if (remaining > 0) {
       if (remaining <= MAX_VIRTUAL_CHUNK_MS) {
@@ -1930,7 +1982,7 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
             const seq = this.docSeq++;
             docSeq = seq;
             const text = typeof s.body === "string" ? s.body : Buffer.from(s.body).toString("utf8");
-            const pinNs = (BigInt(Math.round(this.virtualMs)) * NS_PER_MS).toString();
+            const pinNs = this.pinnedNs ?? (BigInt(Math.round(this.virtualMs)) * NS_PER_MS).toString();
             const pinCall =
               this.clockUnpinned !== null
                 ? `window.__tearPinClock(null,${this.clockUnpinned.virtualMs},${this.clockUnpinned.rawMs})`
