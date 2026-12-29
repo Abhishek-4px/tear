@@ -152,7 +152,7 @@ export interface SocketRow {
 }
 
 /** Key-value values are stored with structured-clone fidelity (`codec.ts`). */
-function encode(value: unknown): string {
+export function encodeValue(value: unknown): string {
   if (value === undefined) throw new TypeError("storage can't hold undefined");
   return serializeStructured(value);
 }
@@ -168,6 +168,21 @@ export interface ListOptions {
   readonly endKey?: string;
   readonly reverse?: boolean;
   readonly limit?: number;
+}
+
+/**
+ * Reads each option once, wherever it's defined (a prototype or a getter too), and nothing else:
+ * `startKey` and `endKey` only when `start` and `end` aren't set.
+ */
+export function copyListOptions(o: ListOptions): { [K in Exclude<keyof ListOptions, "startKey" | "endKey">]-?: ListOptions[K] } {
+  return {
+    start: o.start ?? o.startKey,
+    startAfter: o.startAfter,
+    end: o.end ?? o.endKey,
+    prefix: o.prefix,
+    reverse: o.reverse,
+    limit: o.limit,
+  };
 }
 
 /** The platform's synchronous handle on one object's file. */
@@ -269,7 +284,12 @@ export class DoStore {
   }
 
   put(key: string, value: unknown): void {
-    this.db.query(`insert into ${KV_TABLE} (key, value) values (?, ?) on conflict(key) do update set value = excluded.value`).run(key, encode(value));
+    this.putEncoded(key, encodeValue(value));
+  }
+
+  /** Stores a value {@link encodeValue} already encoded. */
+  putEncoded(key: string, encoded: string): void {
+    this.db.query(`insert into ${KV_TABLE} (key, value) values (?, ?) on conflict(key) do update set value = excluded.value`).run(key, encoded);
   }
 
   delete(key: string): boolean {
