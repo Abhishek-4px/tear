@@ -350,12 +350,21 @@ function preview(value: unknown): string {
   return text.length > MAX_PREVIEW ? text.slice(0, MAX_PREVIEW) + "…" : text;
 }
 
-/** What a built-in holds where Object.keys can't see it; undefined for any other object. */
-function hiddenContent(value: object): unknown {
-  if (util.types.isMap(value) || util.types.isSet(value)) return value;
-  if (util.types.isDate(value)) return value.getTime();
-  if (util.types.isRegExp(value) || util.types.isNativeError(value) || value instanceof URL) return String(value);
-  if (util.types.isAnyArrayBuffer(value)) return Buffer.from(value).toString("latin1");
+/** A built-in's kind and what it holds where Object.keys can't see it; undefined for any other object. */
+function hiddenContent(value: object): unknown[] | undefined {
+  const { types } = util;
+  if (types.isMap(value)) return ["map"]; // their entries are compared by sameEntries
+  if (types.isSet(value)) return ["set"];
+  if (types.isDate(value)) return ["date", value.getTime()];
+  if (types.isRegExp(value)) return ["regexp", value.source, value.flags];
+  if (types.isNativeError(value)) return ["error", value.name, value.message];
+  if (types.isSharedArrayBuffer(value)) return ["sab", Buffer.from(value).toString("latin1")];
+  if (types.isArrayBuffer(value)) {
+    const { detached } = value as { detached?: boolean }; // ES2024. Reading a detached buffer throws.
+    return ["ab", detached || Buffer.from(value).toString("latin1")];
+  }
+  // Not instanceof, which misses a URL from another realm.
+  if (Object.prototype.toString.call(value) === "[object URL]") return ["url", (value as URL).href];
   return undefined;
 }
 
@@ -363,27 +372,25 @@ type Entries = ReadonlyMap<unknown, unknown> | ReadonlySet<unknown>;
 
 /** Whether two Maps, or two Sets, hold deeply equal entries, in any order. */
 function sameEntries(a: Entries, b: Entries): boolean {
+  if (a.size !== b.size) return false;
   const x = new Map<unknown, unknown>(a.entries());
   const y = new Map<unknown, unknown>(b.entries());
   const unmatched = (from: typeof x, to: typeof x) => [...from].filter(([key, value]) => !to.has(key) || !deepEqual(value, to.get(key)));
   // An object key or member has no lookup by content, so those are matched one by one.
   const rest = unmatched(y, x);
-  return (
-    x.size === y.size &&
-    unmatched(x, y).every((entry) => {
-      const at = rest.findIndex((other) => deepEqual(entry, other));
-      if (at >= 0) rest.splice(at, 1);
-      return at >= 0;
-    })
-  );
+  return unmatched(x, y).every((entry) => {
+    const at = rest.findIndex((other) => deepEqual(entry, other));
+    if (at >= 0) rest.splice(at, 1);
+    return at >= 0;
+  });
 }
 
 /** Whether a and b are deeply equal: objects by keys, arrays in order, Maps, Sets, Dates and the like by content. */
 export function deepEqual(a: unknown, b: unknown): boolean {
   if (Object.is(a, b)) return true;
   if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) return false;
-  if ((util.types.isMap(a) && util.types.isMap(b)) || (util.types.isSet(a) && util.types.isSet(b))) return sameEntries(a, b as Entries);
-  if (!Object.is(hiddenContent(a), hiddenContent(b))) return false;
+  if (!deepEqual(hiddenContent(a), hiddenContent(b))) return false;
+  if ((util.types.isMap(a) || util.types.isSet(a)) && !sameEntries(a, b as Entries)) return false;
   if (Array.isArray(a) || Array.isArray(b)) {
     if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
     for (let i = 0; i < a.length; i++) if (!deepEqual(a[i], b[i])) return false;

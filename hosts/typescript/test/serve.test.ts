@@ -896,6 +896,32 @@ describe("serveTestsOn: a test host over its local hosts", () => {
     fails(new URL("http://a.test/"), new URL("http://b.test/"));
     fails(Uint8Array.of(1).buffer, Uint8Array.of(2).buffer);
     fails(new Map([["a", undefined]]), new Map([["b", undefined]]));
+    // Their own properties count too.
+    fails(Object.assign(new Map([["a", 1]]), { extra: 1 }), Object.assign(new Map([["a", 1]]), { extra: 2 }));
+    fails(Object.assign(new Set(["a"]), { extra: 1 }), new Set(["a"]));
+    // Different kinds with the same content.
+    const bytes = (text: string) => new TextEncoder().encode(text).buffer;
+    fails(new Error("a"), bytes("Error: a"));
+    fails(/a/g, bytes("/a/g"));
+    fails(new ArrayBuffer(4), new SharedArrayBuffer(4));
+    fails(new Map(), new Set());
+    // Nothing here may throw anything but a TestFailure.
+    const unprintable = (message: string) => Object.assign(new Error(message), { toString: () => { throw new Error("toString ran"); } });
+    fails(unprintable("a"), unprintable("b"));
+    const detached = () => {
+      const buffer = new ArrayBuffer(4);
+      structuredClone(buffer, { transfer: [buffer] });
+      return buffer;
+    };
+    fails(detached(), new ArrayBuffer(0));
+    // A URL from another realm is no instance of this one's URL.
+    class ForeignURL {
+      #href: string;
+      constructor(href: string) { this.#href = href; }
+      get href() { return this.#href; }
+      get [Symbol.toStringTag]() { return "URL"; }
+    }
+    fails(new ForeignURL("http://a.test/"), new ForeignURL("http://b.test/"));
     // The same object twice on one side must not match two different ones on the other.
     const shared = { id: 1 };
     fails(new Set([shared, { id: 1 }]), new Set([shared, { id: 2 }]));
@@ -907,6 +933,8 @@ describe("serveTestsOn: a test host over its local hosts", () => {
     passes(new Date(1), new Date(1));
     passes(new Date(NaN), new Date(NaN));
     passes(new Error("a"), new Error("a"));
+    passes(detached(), detached());
+    passes(new URL("http://a.test/"), new ForeignURL("http://a.test/"));
     // Values from another realm, as Jest gives a test, are equal by content too.
     passes(new Date(1), runInNewContext("new Date(1)"));
     passes(new Map([["a", { n: 1 }]]), runInNewContext("new Map([['a', { n: 1 }]])"));
