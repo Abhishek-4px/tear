@@ -350,10 +350,40 @@ function preview(value: unknown): string {
   return text.length > MAX_PREVIEW ? text.slice(0, MAX_PREVIEW) + "…" : text;
 }
 
-/** Whether a and b are the same JSON value: objects by keys, arrays in order. */
+/** What a built-in holds where Object.keys can't see it; undefined for any other object. */
+function hiddenContent(value: object): unknown {
+  if (util.types.isMap(value) || util.types.isSet(value)) return value;
+  if (util.types.isDate(value)) return value.getTime();
+  if (util.types.isRegExp(value) || util.types.isNativeError(value) || value instanceof URL) return String(value);
+  if (util.types.isAnyArrayBuffer(value)) return Buffer.from(value).toString("latin1");
+  return undefined;
+}
+
+type Entries = ReadonlyMap<unknown, unknown> | ReadonlySet<unknown>;
+
+/** Whether two Maps, or two Sets, hold deeply equal entries, in any order. */
+function sameEntries(a: Entries, b: Entries): boolean {
+  const x = new Map<unknown, unknown>(a.entries());
+  const y = new Map<unknown, unknown>(b.entries());
+  const unmatched = (from: typeof x, to: typeof x) => [...from].filter(([key, value]) => !to.has(key) || !deepEqual(value, to.get(key)));
+  // An object key or member has no lookup by content, so those are matched one by one.
+  const rest = unmatched(y, x);
+  return (
+    x.size === y.size &&
+    unmatched(x, y).every((entry) => {
+      const at = rest.findIndex((other) => deepEqual(entry, other));
+      if (at >= 0) rest.splice(at, 1);
+      return at >= 0;
+    })
+  );
+}
+
+/** Whether a and b are deeply equal: objects by keys, arrays in order, Maps, Sets, Dates and the like by content. */
 export function deepEqual(a: unknown, b: unknown): boolean {
   if (Object.is(a, b)) return true;
   if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) return false;
+  if ((util.types.isMap(a) && util.types.isMap(b)) || (util.types.isSet(a) && util.types.isSet(b))) return sameEntries(a, b as Entries);
+  if (!Object.is(hiddenContent(a), hiddenContent(b))) return false;
   if (Array.isArray(a) || Array.isArray(b)) {
     if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
     for (let i = 0; i < a.length; i++) if (!deepEqual(a[i], b[i])) return false;
@@ -371,7 +401,7 @@ export function deepEqual(a: unknown, b: unknown): boolean {
 
 /** Whether value matches pattern: every field the pattern names equals, others ignored. */
 export function matchesPattern(value: unknown, pattern: unknown): boolean {
-  if (pattern === null || typeof pattern !== "object") return deepEqual(value, pattern);
+  if (pattern === null || typeof pattern !== "object" || hiddenContent(pattern) !== undefined) return deepEqual(value, pattern);
   if (Array.isArray(pattern)) {
     if (!Array.isArray(value) || value.length !== pattern.length) return false;
     for (let i = 0; i < pattern.length; i++) if (!matchesPattern(value[i], pattern[i])) return false;

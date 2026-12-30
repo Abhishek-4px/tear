@@ -871,6 +871,52 @@ describe("serveTestsOn: a test host over its local hosts", () => {
     expect(high[5]).toMatchObject({ error: { kind: "assert", failure: { name: "stale", message: "known bug: stale (TICKET-1)", knownBug: true, issue: "TICKET-1" } } });
   });
 
+  test("expect compares Maps, Sets, Dates and other built-ins by content", () => {
+    const fails = (actual: unknown, expected: unknown) => {
+      for (const [a, b] of [[actual, expected], [expected, actual]]) {
+        expect(() => tearExpect(a, "value").toEqual(b)).toThrow(TestFailure);
+        expect(() => tearExpect({ v: a }, "value").toEqual({ v: b })).toThrow(TestFailure);
+        expect(() => tearExpect({ v: a, more: 1 }, "value").toMatch({ v: b } as never)).toThrow(TestFailure);
+      }
+    };
+    const passes = (actual: unknown, expected: unknown) => {
+      for (const [a, b] of [[actual, expected], [expected, actual]]) {
+        tearExpect(a, "value").toEqual(b);
+        tearExpect({ v: a, more: 1 }, "value").toMatch({ v: b } as never);
+      }
+    };
+    fails(new Set(["a", "b"]), new Set(["a"]));
+    fails(new Set(["a", "b"]), new Set(["a", "c"]));
+    fails(new Map([["a", 1]]), new Map([["a", 2]]));
+    fails(new Map([["a", { n: [1] }]]), new Map([["a", { n: [2] }]]));
+    fails(new Date(1), new Date(2));
+    fails(new Date(1), new Date(NaN));
+    fails(new Error("a"), new Error("b"));
+    fails(/a/, /a/g);
+    fails(new URL("http://a.test/"), new URL("http://b.test/"));
+    fails(Uint8Array.of(1).buffer, Uint8Array.of(2).buffer);
+    fails(new Map([["a", undefined]]), new Map([["b", undefined]]));
+    // The same object twice on one side must not match two different ones on the other.
+    const shared = { id: 1 };
+    fails(new Set([shared, { id: 1 }]), new Set([shared, { id: 2 }]));
+
+    passes(new Set(["a", "b"]), new Set(["b", "a"]));
+    passes(new Set([{ id: 1 }, { id: 2 }]), new Set([{ id: 2 }, { id: 1 }]));
+    passes(new Map([["a", { n: 1 }], ["b", { n: 2 }]]), new Map([["b", { n: 2 }], ["a", { n: 1 }]]));
+    passes(new Map([[{ id: 1 }, new Set([1])]]), new Map([[{ id: 1 }, new Set([1])]]));
+    passes(new Date(1), new Date(1));
+    passes(new Date(NaN), new Date(NaN));
+    passes(new Error("a"), new Error("a"));
+    // Values from another realm, as Jest gives a test, are equal by content too.
+    passes(new Date(1), runInNewContext("new Date(1)"));
+    passes(new Map([["a", { n: 1 }]]), runInNewContext("new Map([['a', { n: 1 }]])"));
+
+    for (const value of [new Set(["a"]), new Map([["a", 1]]), new Date(1), new Error("a")]) {
+      expect(() => tearExpect<unknown>(value, "value").toEqual({})).toThrow(TestFailure);
+      expect(() => tearExpect<unknown>({}, "value").toEqual(value)).toThrow(TestFailure);
+    }
+  });
+
   test("an unnamed act failure takes the action's tag", async () => {
     const t: Test<unknown, undefined, { app: ReturnType<typeof counter> }> = {
       kind: "tear-test",

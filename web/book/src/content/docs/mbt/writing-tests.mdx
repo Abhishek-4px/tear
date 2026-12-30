@@ -360,7 +360,7 @@ The assertion calls fail a step. They all throw a `TestFailure`, and the host se
 
 | Call | Fails when |
 |---|---|
-| `expect(actual, name).toEqual(expected)` | The values differ deeply: object keys and array order both matter. |
+| `expect(actual, name).toEqual(expected)` | The values differ deeply: object keys and array order both matter. A `Map`, `Set` or `Date` is compared by its content. |
 | `expect(actual, name).toMatch(pattern)` | `actual` doesn't contain `pattern`: every field the pattern names must match; fields it doesn't name are ignored. Pattern arrays must have the same length. |
 | `assert(cond, name, message?)` | `cond` is falsy. |
 | `fail(name, message?)` | Always. |
