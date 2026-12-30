@@ -94,7 +94,7 @@ import {
 } from "./state.ts";
 import { DoStore, StorageFile, storageDir, storagePath } from "./storage.ts";
 import { TearWebSocket, WebSocketRequestResponsePair, frameData, installPlatformGlobals, uninstallPlatformGlobals, webSocketOf } from "./websocket.ts";
-import { Wire, bytesOf } from "./wire.ts";
+import { Wire, bytesOf, errorMessage } from "./wire.ts";
 import { type WranglerConfig, duplicateBindingName, loadWrangler } from "./wrangler.ts";
 
 /** tear's layers for one Durable Object node. */
@@ -283,6 +283,10 @@ interface DoNode {
   generation: number;
   /** `ctx.abort` reset the object during a run: its fibers are purged once the run is over. */
   purge: boolean;
+  /** A `blockConcurrencyWhile` callback threw: the object is reset once this turn of it ends. */
+  failed: { readonly err: unknown } | null;
+  /** An alarm fired and no event has reached the instance since: a failing constructor fails it too. */
+  alarmFired: boolean;
   wire: Wire;
   instance: DoInstance | null;
   inbox: GateEvent[];
@@ -786,6 +790,7 @@ export class CloudflarePlatform implements PlatformAdapter {
       d.wire.beginTurn();
       if (item === "timers") {
         if (this.alarmDue(t, d)) {
+          d.alarmFired = true;
           await this.wake(t, d);
           // The constructor may have deleted or moved it.
           if (this.alarmDue(t, d)) this.queueAlarm(d);
@@ -912,7 +917,7 @@ export class CloudflarePlatform implements PlatformAdapter {
       t.workerEnv = this.makeEnv(t, node, () => t.worker);
       return;
     }
-    this.reset(t, this.doNode(t, node), "evicted");
+    this.reset(t, this.doNode(t, node), null);
   }
 
   /**
@@ -929,7 +934,7 @@ export class CloudflarePlatform implements PlatformAdapter {
     if (isolate !== "worker") {
       for (const d of t.dos.values()) {
         if (d.className !== isolate || d.instance === null) continue;
-        this.reset(t, d, "evicted");
+        this.reset(t, d, null);
         // Its timers and fibers go with the old copy of the module, as an eviction's do.
         t.runtime.purge?.(d.name);
       }
@@ -949,14 +954,18 @@ export class CloudflarePlatform implements PlatformAdapter {
   }
 
   /**
-   * Drops an object's memory and keeps its storage (eviction, `ctx.abort`): queued and open
-   * requests are reset with `reason` (their callers' error), output the gate held is dropped
+   * Drops an object's memory and keeps its storage: eviction when `aborted` is null, else
+   * `ctx.abort` or a throw in `blockConcurrencyWhile`, with its reason. Queued and open requests
+   * are reset with the reason (their callers' error), output the gate held is dropped
    * with its unconfirmed writes, a fired alarm whose handler didn't finish fires again, and the
    * instance and its built context go; its Scope is dropped, not closed, so no finalizer runs. Its
-   * fibers and sleeps are purged by the runtime. Hibernated WebSockets stay (`ctx.abort` closes them).
+   * fibers and sleeps are purged by the runtime. Hibernated WebSockets stay (an abort closes them).
    */
-  private reset(t: Trial, d: DoNode, reason: string): void {
+  private reset(t: Trial, d: DoNode, aborted: string | null): void {
+    const reason = aborted ?? "evicted";
     d.generation += 1;
+    d.failed = null;
+    d.alarmFired = false;
     if (d.writes.issued > d.writes.confirmed) d.lost.push([d.writes.confirmed + 1, d.writes.issued]);
     d.writes.confirmed = d.writes.issued;
     // Held output is dropped with the writes it waited for; connections it would have opened never existed.
@@ -993,7 +1002,7 @@ export class CloudflarePlatform implements PlatformAdapter {
       if (ev.kind === "ws-close") {
         const s = d.sockets.get(ev.conn);
         if (s !== undefined && s.closing !== true && ev.wasClean) {
-          const [code, why] = reason === "evicted" ? [ev.code, ev.reason] : [1006, "Connection ended"];
+          const [code, why] = aborted === null ? [ev.code, ev.reason] : [1006, "Connection ended"];
           t.out.push({ conn: s.conn, from: d.name, to: s.peer, kind: "ws-close", code, reason: why });
         }
         d.sockets.delete(ev.conn);
@@ -1014,8 +1023,8 @@ export class CloudflarePlatform implements PlatformAdapter {
     d.store.retryAlarm();
     d.instance = null;
     d.wrappers = new Map();
-    if (reason !== "evicted") {
-      // ctx.abort: the object's WebSockets are disconnected, as workerd does.
+    if (aborted !== null) {
+      // The object's WebSockets are disconnected, as workerd does.
       for (const s of d.sockets.values()) {
         d.wire.markClosed(s.conn);
         t.out.push({ conn: s.conn, from: d.name, to: s.peer, kind: "ws-close", code: 1006, reason: "Connection ended" });
@@ -1024,7 +1033,32 @@ export class CloudflarePlatform implements PlatformAdapter {
       d.sockets.clear();
       d.store.clearSockets();
     }
-    t.events.push({ node: d.name, name: reason === "evicted" ? "evicted" : "aborted", tNs: t.clock.nowNs(), ...(reason === "evicted" ? {} : { data: reason }) });
+    t.events.push({ node: d.name, name: aborted === null ? "evicted" : "aborted", tNs: t.clock.nowNs(), ...(aborted === null ? {} : { data: aborted }) });
+  }
+
+  /**
+   * Resets the object after a `blockConcurrencyWhile` callback threw. A fired alarm failed with it
+   * and backs off, as workerd does. It counts as a retry only if `alarm()` had started, not if it
+   * still waited at the gate or for the constructor.
+   */
+  private resetFailed(t: Trial, d: DoNode, err: unknown): void {
+    // First, so the alarm read is the stored one, not one the open transaction set.
+    if (d.store.db.inTransaction) d.store.db.run("rollback");
+    const alarm = d.store.alarm();
+    const started = alarm?.running === true && !d.alarmQueued();
+    // The constructor may have failed before the alarm was queued: it still fired if it's due.
+    const waited = d.alarmQueued() || (d.alarmFired && alarm !== null && alarm.alarmNs <= t.clock.nowNs());
+    this.reset(t, d, errorMessage(err));
+    t.runtime.purge?.(d.name);
+    if (!started && !waited) return;
+    d.store.markRunning();
+    this.alarmFailed(t, d, err, started);
+  }
+
+  /** A fired alarm failed: it's retried with workerd's backoff, up to its limit if `alarm()` had started. */
+  private alarmFailed(t: Trial, d: DoNode, err: unknown, started = true): void {
+    const retry = d.alarmQueued() ? null : d.store.failAlarm(t.clock.nowNs(), started);
+    t.events.push({ node: d.name, name: "alarm.failed", tNs: t.clock.nowNs(), data: { error: String(err), retryAtNs: retry === null ? null : retry.toString() } });
   }
 
   async close(): Promise<void> {
@@ -1402,6 +1436,8 @@ export class CloudflarePlatform implements PlatformAdapter {
       kickScheduled: false,
       generation: 0,
       purge: false,
+      failed: null,
+      alarmFired: false,
       wire: null as unknown as Wire,
       instance: null,
       inbox: [],
@@ -1444,7 +1480,7 @@ export class CloudflarePlatform implements PlatformAdapter {
     d.kickScheduled = true;
     raw.queueMicrotask(() => {
       d.kickScheduled = false;
-      while (d.inbox.length === 0 && (d.ops.length > 0 || d.io.length > 0)) {
+      while (d.failed === null && d.inbox.length === 0 && (d.ops.length > 0 || d.io.length > 0)) {
         if (d.ops.length > 0) this.runOp(t, d);
         else d.io.shift()!.run();
       }
@@ -1491,6 +1527,9 @@ export class CloudflarePlatform implements PlatformAdapter {
         this.reset(t, d, reason);
         d.purge = true;
       },
+      fail: (err) => {
+        d.failed ??= { err };
+      },
       acceptWebSocket: (ws, tags) => {
         if (!(ws instanceof TearWebSocket) || ws.role !== "pair") throw new TypeError("acceptWebSocket() takes the server end of a WebSocketPair");
         // An end accepted with ws.accept() (or before) can't also be accepted for hibernation.
@@ -1535,6 +1574,8 @@ export class CloudflarePlatform implements PlatformAdapter {
       const ran = await rt.runEffect(d.name, build, t.clock.nowNs());
       // Building may read storage: its operations complete as the object settles.
       const context = ran.done ? ran.value : await this.until(t, d, ran.result);
+      // The layer awaited a blockConcurrencyWhile that threw: the reset at the end of the turn is next.
+      if (d.failed !== null) return;
       d.instance = { kind: "effect", wiring, context: context as Context.Context<unknown>, scope };
       return;
     }
@@ -1747,6 +1788,10 @@ export class CloudflarePlatform implements PlatformAdapter {
       }
       const wire = d === null ? t.worker : d.wire;
       await wire.settleLocal();
+      if (d !== null && d.failed !== null) {
+        this.resetFailed(t, d, d.failed.err);
+        continue;
+      }
       if (d !== null && d.pendingCalls.size > 0) {
         await Promise.allSettled([...d.pendingCalls]);
         continue;
@@ -1779,8 +1824,8 @@ export class CloudflarePlatform implements PlatformAdapter {
     }
   }
 
-  /** Settles the object (completing its storage operations) until `p` settles. */
-  private async until<A>(t: Trial, d: DoNode, p: Promise<A>): Promise<A> {
+  /** Settles the object (completing its storage operations) until `p` settles, or the object failed. */
+  private async until<A>(t: Trial, d: DoNode, p: Promise<A>): Promise<A | undefined> {
     let out: { ok: true; value: A } | { ok: false; err: unknown } | null = null;
     p.then(
       (value) => (out = { ok: true, value }),
@@ -1788,11 +1833,14 @@ export class CloudflarePlatform implements PlatformAdapter {
     );
     const max = this.opts.maxRounds ?? 1000;
     for (let round = 0; ; round++) {
+      // Before the next operation: what the object wrote just before it failed is dropped.
+      if (d.failed !== null) return undefined;
       if (d.ops.length > 0) this.runOp(t, d);
       else if (d.io.length > 0) d.io.shift()!.run();
       await t.runtime.run(d.name, () => undefined, t.clock.nowNs());
       await d.wire.settleLocal();
       if (out !== null) break;
+      if (d.failed !== null) return undefined;
       const stuck = d.ops.length === 0 && d.io.length === 0 && !d.wire.busy && t.runtime.quiet(d.name).idle;
       if (stuck || round >= max) {
         throw new SystemFailure("no-quiet", `${d.name}'s constructor didn't finish at quiet: it waits on a timer or a peer`);
@@ -1830,6 +1878,7 @@ export class CloudflarePlatform implements PlatformAdapter {
   }
 
   private async dispatch(t: Trial, d: DoNode, ev: GateEvent): Promise<void> {
+    d.alarmFired = false;
     if (ev.kind === "ws-message" || ev.kind === "ws-close") {
       const s = d.sockets.get(ev.conn);
       if (s === undefined) return;
@@ -1912,7 +1961,8 @@ export class CloudflarePlatform implements PlatformAdapter {
       });
       follow(
         ran,
-        (res) => gen === d.generation && d.wire.respond(conn, res),
+        // A response made in the turn a blockConcurrencyWhile callback threw never leaves.
+        (res) => gen === d.generation && d.failed === null && d.wire.respond(conn, res),
         (err) => gen === d.generation && d.wire.respondError(conn, err),
       );
       return;
@@ -1935,9 +1985,7 @@ export class CloudflarePlatform implements PlatformAdapter {
         if (gen === d.generation && !d.alarmQueued()) d.store.finishAlarm();
       },
       (err) => {
-        if (gen !== d.generation) return;
-        const retry = d.alarmQueued() ? null : d.store.failAlarm(t.clock.nowNs());
-        t.events.push({ node: d.name, name: "alarm.failed", tNs: t.clock.nowNs(), data: { error: String(err), retryAtNs: retry === null ? null : retry.toString() } });
+        if (gen === d.generation) this.alarmFailed(t, d, err);
       },
     );
   }
