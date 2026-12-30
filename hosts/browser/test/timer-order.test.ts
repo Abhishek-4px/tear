@@ -39,9 +39,9 @@ const host = browser<void, string, string[]>({
   start: async (page) => {
     await page.route("**/no-content", (route) => route.fulfill({ status: 204 }));
     await page.route("**/zip", (route) => route.fulfill({ status: 200, contentType: "application/zip", body: "PK" }));
-    await page.route("**/never", () => {});
-    await page.route("**/slow-zip", async (route) => {
-      await Bun.sleep(80);
+    await page.route("**/never*", () => {});
+    await page.route("**/slow-zip*", async (route) => {
+      await Bun.sleep(Number(new URL(route.request().url()).search.slice(1) || 80));
       await route.fulfill({ status: 200, contentType: "application/zip", body: "PK" });
     });
   },
@@ -306,6 +306,110 @@ describe("timers due in the same millisecond", () => {
       \`)`));
       await h.timers(EPOCH + 61n * MS);
       expect(await h.observe<string[]>()).toEqual(["navigate", "timer", "frame", "first", "message", "second"]);
+    } finally {
+      await h.close();
+    }
+  }, 60_000);
+
+  test("replacing a stuck navigation again and again doesn't add up its waits", async () => {
+    const h = harness(host);
+    await h.open();
+    try {
+      ok(await h.act(FRAME));
+      ok(await h.act(`
+        for (let i = 0; i < 8; i++) setTimeout(() => {
+          say("timer " + i);
+          frame.location.href = "/never?" + i;
+        }, 5 + i * 5);
+      `));
+      const start = performance.now();
+      await h.timers(EPOCH + 45n * MS);
+      // Eight full waits take 16 s. The waits stop at 9.5 s, and the rest is room for a busy machine.
+      expect(performance.now() - start).toBeLessThan(13_000);
+      expect(await h.observe<string[]>()).toEqual(Array.from({ length: 8 }, (_, i) => `timer ${i}@${5 + i * 5}`));
+    } finally {
+      await h.close();
+    }
+  }, 60_000);
+
+  // A download answered after `ms`, then two timers due together. The first one's message runs before
+  // the second only if the download was waited for.
+  const download = (ms: number, at: number) => `frame.eval(\`{
+    const channel = new MessageChannel();
+    channel.port1.onmessage = () => parent.log.push("message");
+    setTimeout(() => { location.href = "/slow-zip?${ms}"; }, ${at});
+    setTimeout(() => { parent.log.push("first"); channel.port2.postMessage(0); }, ${at + 1});
+    setTimeout(() => parent.log.push("second"), ${at + 1});
+  }\`); 0`;
+
+  for (const [stuck, ms] of [[2, 1_500], [3, 1_500]] as const) {
+    test(`${stuck} stuck navigations don't cut short a download that takes ${ms} ms`, async () => {
+      const h = harness(host);
+      await h.open();
+      try {
+        ok(await h.act(`${FRAME}.then(() => { window.stuck = frame; })`));
+        ok(await h.act(FRAME));
+        ok(await h.act(`for (let i = 1; i <= ${stuck}; i++) setTimeout(() => { stuck.location.href = "/never?" + i; }, i * 2);`));
+        ok(await h.act(download(ms, 16)));
+        await h.timers(EPOCH + 30n * MS);
+        expect(await h.observe<string[]>()).toEqual(["first", "message", "second"]);
+      } finally {
+        await h.close();
+      }
+    }, 60_000);
+  }
+
+  const shortTimeout = process.env["TEAR_CALL_TIMEOUT_MS"] === "3000";
+  test.skipIf(shortTimeout)("an earlier advance's stuck navigation doesn't limit the waits under a short call timeout", async () => {
+    // The host reads the timeout when it loads, so the test below runs in a process of its own.
+    const child = Bun.spawn([process.execPath, "test", import.meta.path, "-t", "stuck in an earlier advance"], {
+      env: { ...process.env, TEAR_CALL_TIMEOUT_MS: "3000" }, stdout: "ignore", stderr: "pipe",
+    });
+    const output = await new Response(child.stderr).text();
+    expect(output).toContain(" 1 pass");
+    expect(await child.exited).toBe(0);
+  }, 60_000);
+
+  test.skipIf(!shortTimeout)("stuck in an earlier advance", async () => {
+    const h = harness(host);
+    await h.open();
+    try {
+      ok(await h.act(`${FRAME}.then(() => { window.stuck = frame; })`));
+      ok(await h.act(FRAME));
+      ok(await h.act(`setTimeout(() => { stuck.location.href = "/never"; }, 2);`));
+      await h.timers(EPOCH + 10n * MS);
+      // Together these take longer than an advance with a stuck navigation may wait.
+      for (const at of [5, 15, 25]) ok(await h.act(download(1_200, at)));
+      await h.timers(EPOCH + 50n * MS);
+      expect(await h.observe<string[]>()).toEqual(Array(3).fill(["first", "message", "second"]).flat());
+    } finally {
+      await h.close();
+    }
+  }, 60_000);
+
+  test("frames stuck at the same time share one wait", async () => {
+    const h = harness(host);
+    await h.open();
+    try {
+      for (let i = 0; i < 5; i++) ok(await h.act(`${FRAME}.then(() => { (window.stuck ??= []).push(frame); })`));
+      ok(await h.act(FRAME));
+      ok(await h.act(`setTimeout(() => { for (const f of stuck) f.location.href = "/never"; }, 2);`));
+      ok(await h.act(download(1_500, 16)));
+      await h.timers(EPOCH + 30n * MS);
+      expect(await h.observe<string[]>()).toEqual(["first", "message", "second"]);
+    } finally {
+      await h.close();
+    }
+  }, 60_000);
+
+  test("slow downloads that are answered don't shorten each other's wait", async () => {
+    const h = harness(host);
+    await h.open();
+    try {
+      ok(await h.act(FRAME));
+      for (const at of [5, 15, 25]) ok(await h.act(download(1_500, at)));
+      await h.timers(EPOCH + 40n * MS);
+      expect(await h.observe<string[]>()).toEqual(Array(3).fill(["first", "message", "second"]).flat());
     } finally {
       await h.close();
     }

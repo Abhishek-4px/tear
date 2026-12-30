@@ -161,6 +161,8 @@ const SETTLE_ROUNDS = 20;
 const GONE_WAIT_MS = 1_000;
 const NAVIGATION_WAIT_MS = 2_000;
 const HELD_TIMER_WAIT_MS = 5_000;
+/** How long an advance in which a navigation got stuck can go on waiting for others: tear's call timeout less 500 ms to finish the call, or half of a timeout under a second. */
+const STUCK_ADVANCE_MS = Math.max(CLOCK_TIMEOUT_MS, 2 * CLOCK_TIMEOUT_MS - 500);
 const MAX_RAF_STEPS = 64;
 const MAX_VIRTUAL_CHUNK_MS = 7 * 24 * 60 * 60 * 1000;
 const NS_PER_MS = 1_000_000n;
@@ -243,6 +245,10 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
   private readonly popupInits = new Set<Promise<void>>();
   /** When the host first saw each pending navigation, by id. */
   private readonly navigatingSince = new Map<string, number>();
+  /** Real time at which the current advance started. */
+  private advanceStart = 0;
+  /** Whether a navigation that started in this advance got stuck. Replacing one again and again could then use up tear's call timeout. */
+  private advanceStuck = false;
   private baseFrameTicksMs = 1000;
   /** tear's virtual clock in ms (never drifts from T). */
   private virtualMs = 0;
@@ -1017,7 +1023,10 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
         if (more.holding !== null && waited > HELD_TIMER_WAIT_MS) {
           throw new SystemFailure("defect", `browser(): a timer in ${more.holding} is due, but a navigation of that page or one around it has neither replaced it nor ended in ${HELD_TIMER_WAIT_MS} ms`);
         }
-        if (more.holding !== null || waited <= NAVIGATION_WAIT_MS) waiting = true;
+        const left = this.advanceStuck ? this.advanceStart + STUCK_ADVANCE_MS - Date.now() : Infinity;
+        if (more.holding !== null || (waited <= NAVIGATION_WAIT_MS && left > 0)) waiting = true;
+        // One left over from an earlier advance doesn't limit this one's waits.
+        else if (since >= this.advanceStart) this.advanceStuck = true;
       }
       if (!waiting) break;
       // Frames served one after another need Blink to run before the next one can load.
@@ -1079,6 +1088,8 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
   /** Advances Blink VirtualTime to `targetNs`, stepping to `min(rafMs, heldMs, animMs, timerMs)` so held timers, animation boundaries, mid-jump timer-born animations, and rAFs fire in exact causal order. */
   private async advanceVirtualTime(targetNs: bigint): Promise<void> {
     const targetMs = Number(targetNs / NS_PER_MS);
+    this.advanceStart = Date.now();
+    this.advanceStuck = false;
     let lastZeroDeltaPulse: { atMs: number; activity: number } | null = null;
     let bumpedNoOpActivity: number | null = null;
     for (let step = 0; step < MAX_RAF_STEPS * 4; step++) {
