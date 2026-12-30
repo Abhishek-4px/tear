@@ -38,6 +38,7 @@ const OUTGOING: unique symbol = Symbol("tear.ws.outgoing");
 const TERMINATE: unique symbol = Symbol("tear.ws.terminate");
 const CLOSE: unique symbol = Symbol("tear.ws.close");
 const ABORTED: unique symbol = Symbol("tear.ws.aborted");
+export const INSTANCE: unique symbol = Symbol("tear.ws.instance");
 /** Set on the options of a socket the `ws` shim opens, which writes its headers as `ws` does. */
 export const WS_PACKAGE: unique symbol = Symbol("tear.ws.package");
 const WS_LISTENER: unique symbol = Symbol("tear.ws.listener");
@@ -491,6 +492,7 @@ export class TearClientWebSocket extends EventTarget {
   readonly #handlers = new Map<string, unknown>(); // what the app set `on...` to, by event type
   [ABORTED] = false; // aborted by this side
   [FAILURE]: HandshakeFailure = "cut"; // read once the handshake failed
+  [INSTANCE]: EventTarget = this; // the socket the app has, which its events fire on
   readonly [OUTGOING]: Outgoing;
 
   private readonly port: WsPort;
@@ -594,12 +596,12 @@ export class TearClientWebSocket extends EventTarget {
         if (this.readyState !== CONNECTING) return;
         this.readyState = OPEN;
         this.protocol = m.protocol ?? "";
-        this.dispatchEvent(new Event("open"));
+        this[INSTANCE].dispatchEvent(new Event("open"));
         return;
       case "ws-message": {
         if (this.readyState !== OPEN) return;
         const data = "text" in m.body ? m.body.text : binaryOf(m.body, this.binaryType);
-        this.dispatchEvent(this.frameEvent("message", data));
+        this[INSTANCE].dispatchEvent(this.frameEvent("message", data));
         return;
       }
       case "ws-ping":
@@ -611,11 +613,11 @@ export class TearClientWebSocket extends EventTarget {
           kind: "ws-pong",
           ...(m.body === undefined ? {} : { body: m.body }),
         });
-        this.dispatchEvent(this.frameEvent("ping", bodyBuffer(m.body)));
+        this[INSTANCE].dispatchEvent(this.frameEvent("ping", bodyBuffer(m.body)));
         return;
       case "ws-pong":
         if (this.readyState !== OPEN) return;
-        this.dispatchEvent(this.frameEvent("pong", bodyBuffer(m.body)));
+        this[INSTANCE].dispatchEvent(this.frameEvent("pong", bodyBuffer(m.body)));
         return;
       case "ws-close": {
         const initiated = this.readyState === CLOSING;
@@ -623,7 +625,7 @@ export class TearClientWebSocket extends EventTarget {
         this[OUTGOING].drop();
         // The closing handshake: echo the server's close.
         if (!initiated) this.port.send({ conn: this.conn, from: this.port.node(), to: this.to, kind: "ws-close", code: m.code, reason: m.reason });
-        this.dispatchEvent(closeEvent(m.code, m.reason, true));
+        this[INSTANCE].dispatchEvent(closeEvent(m.code, m.reason, true));
         return;
       }
       case "response":
@@ -650,8 +652,8 @@ export class TearClientWebSocket extends EventTarget {
 
   private lost(error: Event | null): void {
     this.readyState = CLOSED;
-    if (error !== null) this.dispatchEvent(error);
-    this.dispatchEvent(closeEvent(1006, "", false));
+    if (error !== null) this[INSTANCE].dispatchEvent(error);
+    this[INSTANCE].dispatchEvent(closeEvent(1006, "", false));
   }
 
   /** The `error` event, or null for none. `failure` is why the handshake failed, if that's what happened: Node's event never says. */
@@ -692,14 +694,14 @@ export class TearClientWebSocket extends EventTarget {
     const handler = Object(value) === value ? value : null;
     this.#handlers.set(type, handler);
     // One that replaces another goes behind the other listeners on Node, and keeps its place on Bun.
-    if (!onBun || handler === null) super.removeEventListener(type, this.#callHandler);
-    if (handler !== null) super.addEventListener(type, this.#callHandler);
+    if (!onBun || handler === null) super.removeEventListener.call(this[INSTANCE], type, this.#callHandler);
+    if (handler !== null) super.addEventListener.call(this[INSTANCE], type, this.#callHandler);
   }
 
   readonly #callHandler = (ev: Event): void => {
     const handler = this.#handlers.get(ev.type);
     try {
-      if (typeof handler === "function" && handler.call(this, ev) === false && this.cancelOnFalse) {
+      if (typeof handler === "function" && handler.call(this[INSTANCE], ev) === false && this.cancelOnFalse) {
         ev.preventDefault();
       }
     } catch (err) {
