@@ -51,7 +51,7 @@ import * as Context from "effect/Context";
 import * as Layer from "effect/Layer";
 import * as Scope from "effect/Scope";
 import { currentTimeHandler } from "@tear/host";
-import { builtins } from "@tear/host/builtins";
+import { builtins, packageStorage } from "@tear/host/builtins";
 import { EffectRuntimeAdapter, SplitMix64, StepScheduler, deriveSubseed, tearHttpClientLayer } from "@tear/host/effect";
 import {
   type ActOutcome,
@@ -324,6 +324,8 @@ interface Trial {
   readonly no: number;
   /** One copy of the Worker's module per isolate (`worker`, or a Durable Object class). */
   readonly isolates: Map<string, Record<string, unknown>>;
+  /** Each class's `env`, shared by its objects as their module is. */
+  readonly isolateEnvs: Map<string, Record<string, unknown>>;
   readonly isolateGen: Map<string, number>;
   /** An isolate's copy of the Worker's module is loading. */
   loading: boolean;
@@ -364,6 +366,9 @@ interface Trial {
   acts: number;
   qConn: number;
 }
+
+/** The object whose code is running, also after an `await`: a binding works for whichever object uses it. */
+const runningNode = packageStorage<string>("@anomaly/tear-cloudflare", "running");
 
 /** A URL's path with id-like segments as `*` (version segments such as `v1` kept). */
 function pathPattern(url: string): string {
@@ -581,6 +586,7 @@ export class CloudflarePlatform implements PlatformAdapter {
       extraEnv: {},
       no: ++trials,
       isolates: new Map(),
+      isolateEnvs: new Map(),
       isolateGen: new Map(),
       loading: false,
       worker: null as unknown as Wire,
@@ -636,7 +642,7 @@ export class CloudflarePlatform implements PlatformAdapter {
       const path = join(req.dataDir, "d1", `${encodeURIComponent(b.binding)}.sqlite`);
       t.d1.set(b.binding, new D1Store(b.binding, path, this.sqlEnv(t, `d1:${b.binding}`), this.opts.fsync === true));
     }
-    t.workerEnv = this.makeEnv(t, this.workerNode, () => t.worker);
+    t.workerEnv = this.makeEnv(t);
     if (req.restart) {
       this.restoreUniqueCounter(t);
       this.loadDelayed(t);
@@ -780,6 +786,10 @@ export class CloudflarePlatform implements PlatformAdapter {
   }
 
   async deliver(node: string, item: WireMessage | "timers", schedule: Schedule | undefined): Promise<void> {
+    await runningNode.run(node, () => this.turn(node, item, schedule));
+  }
+
+  private async turn(node: string, item: WireMessage | "timers", schedule: Schedule | undefined): Promise<void> {
     const t = this.live();
     if (node === this.workerNode) {
       t.workerScheduler.begin(schedule);
@@ -921,7 +931,6 @@ export class CloudflarePlatform implements PlatformAdapter {
     if (node === this.workerNode) {
       t.worker.close(true);
       t.worker = this.newWire(t, node);
-      t.workerEnv = this.makeEnv(t, node, () => t.worker);
       return;
     }
     this.reset(t, this.doNode(t, node), null);
@@ -937,6 +946,7 @@ export class CloudflarePlatform implements PlatformAdapter {
       throw new SystemFailure("defect", `no isolate ${isolate}: it's "worker" or a Durable Object class`);
     }
     t.isolates.delete(isolate);
+    t.isolateEnvs.delete(isolate);
     t.isolateGen.set(isolate, (t.isolateGen.get(isolate) ?? 0) + 1);
     if (isolate !== "worker") {
       for (const d of t.dos.values()) {
@@ -950,7 +960,7 @@ export class CloudflarePlatform implements PlatformAdapter {
       // timers purged, waitUntil work dropped. The next invocation loads a fresh copy of the module.
       t.worker.close(true, "isolate reset");
       t.worker = this.newWire(t, this.workerNode);
-      t.workerEnv = this.makeEnv(t, this.workerNode, () => t.worker);
+      t.workerEnv = this.makeEnv(t);
       t.workerIo = [];
       t.waitUntil.clear();
       t.inflight = 0;
@@ -1020,7 +1030,8 @@ export class CloudflarePlatform implements PlatformAdapter {
     d.ops = [];
     d.io = [];
     d.tx = { owner: null, waiters: [], alarmChanged: false };
-    d.wire.close(true, reason);
+    // Closing it runs the object's code that listens for `request.signal`'s abort.
+    runningNode.run(d.name, () => d.wire.close(true, reason));
     // The replacement wire already marks every retired live connection closed.
     d.wire = this.newWire(t, d.name);
     if (d.store.db.inTransaction) d.store.db.run("rollback");
@@ -1254,9 +1265,15 @@ export class CloudflarePlatform implements PlatformAdapter {
     while (d.held.length > 0 && d.held[0]!.w <= d.writes.confirmed) t.out.push(d.held.shift()!.m);
   }
 
+  /** The node whose code is running. What a file sets up as it loads has none of its own: it runs for the node whose turn it is. */
+  private running(): string {
+    return runningNode.getStore() ?? currentTimeHandler()?.node ?? this.workerNode;
+  }
+
   /** The env a Worker or object sees: namespaces, KV, D1, queues, vars, extras. */
-  private makeEnv(t: Trial, node: string, wire: () => Wire): Record<string, unknown> {
+  private makeEnv(t: Trial): Record<string, unknown> {
     const cfg = this.wrangler;
+    const wire = () => t.dos.get(this.running())?.wire ?? t.worker;
     // A failure of the trial as well as an error, so the reason is shown even when the app catches it.
     const unsupported = (what: string) => (use: string): never => {
       const message = `tear doesn't support ${what} (${use}) yet`;
@@ -1274,24 +1291,30 @@ export class CloudflarePlatform implements PlatformAdapter {
     // After those two, so a test can give a fake one that has what tear doesn't.
     Object.assign(env, t.extraEnv);
     for (const b of cfg.durableObjects) env[b.name] = this.namespace(t, b.className, wire);
-    const ctx = this.bindingContext(t, node);
+    const ctx = this.bindingContext(t);
     for (const [binding, store] of t.kv) env[binding] = store.namespace(ctx);
     for (const [binding, store] of t.d1) env[binding] = store.database(ctx);
     for (const p of cfg.queueProducers) {
       env[p.binding] = producer(p.queue, {
         ...ctx,
+        // The spread would keep whichever node is running now.
+        get node() {
+          return ctx.node;
+        },
         newId: () => hex(this.nextUnique(t)) + hex(this.nextUnique(t)),
-        enqueue: (queue, envelopes, delaySeconds) => this.enqueue(t, node, queue, envelopes, delaySeconds),
+        enqueue: (queue, envelopes, delaySeconds) => this.enqueue(t, this.running(), queue, envelopes, delaySeconds),
       });
     }
     return env;
   }
 
-  /** What KV, D1 and Queues need from the platform for `node`. */
-  private bindingContext(t: Trial, node: string): BindingContext {
+  /** What KV, D1 and Queues need from the platform for the node running. */
+  private bindingContext(t: Trial): BindingContext {
     const self = this;
     return {
-      node,
+      get node() {
+        return self.running();
+      },
       nowNs: () => t.clock.nowNs(),
       io<T>(label: string, fn: () => T | Promise<T>): Promise<T> {
         return new Promise<T>((resolve, reject) => {
@@ -1302,7 +1325,7 @@ export class CloudflarePlatform implements PlatformAdapter {
               reject(err);
             }
           };
-          const d = t.dos.get(node);
+          const d = t.dos.get(self.running());
           if (d === undefined) {
             t.workerIo.push({ id: t.workerNextId++, label, run });
             self.kickWorker(t);
@@ -1314,7 +1337,7 @@ export class CloudflarePlatform implements PlatformAdapter {
         });
       },
       choose(labels: readonly string[]): number {
-        const d = t.dos.get(node);
+        const d = t.dos.get(self.running());
         const scheduler = d?.scheduler ?? t.workerScheduler;
         const ids = labels.map(() => String(d !== undefined ? d.nextEvent++ : t.workerNextId++));
         const chosen = scheduler.pick(labels.map((label, i) => ({ id: ids[i]!, label })));
@@ -1551,7 +1574,8 @@ export class CloudflarePlatform implements PlatformAdapter {
   /** Instantiates the object if it has no instance (first event, or after eviction). */
   private async wake(t: Trial, d: DoNode): Promise<void> {
     if (d.instance !== null) return;
-    const env = this.makeEnv(t, d.name, () => d.wire);
+    const env = t.isolateEnvs.get(d.className) ?? this.makeEnv(t);
+    t.isolateEnvs.set(d.className, env);
     const state = makeState(d, d.id, {
       waitUntil: (p) => void p.catch(() => {}),
       abort: (reason) => {
@@ -2207,7 +2231,6 @@ export class CloudflarePlatform implements PlatformAdapter {
     if (chosen.id !== cut) return false;
     t.worker.close(true, "cut");
     t.worker = this.newWire(t, this.workerNode);
-    t.workerEnv = this.makeEnv(t, this.workerNode, () => t.worker);
     t.runtime.purge?.(this.workerNode);
     t.events.push({ node: this.workerNode, name: "background.cut", tNs: t.clock.nowNs() });
     return true;
@@ -2473,6 +2496,13 @@ function routeToWires(
       const wire = wires.get(node);
       return wire === undefined ? Promise.reject(new SystemFailure("unhooked-traffic", `${node} has no connections to send on`)) : wire.fetch(input, init);
     }) as typeof globalThis.fetch;
+    // A node can wait for a promise of another's, and carry on during that one's turn. A timer it sets
+    // then is still its own.
+    const timer = h.timer.bind(h);
+    h.timer = (kind, fn, delayMs, repeat, queue) => {
+      const owner = runningNode.getStore();
+      return timer(kind, owner === undefined || owner === node ? fn : () => runningNode.run(owner, fn), delayMs, repeat, queue);
+    };
     h.escape = (e) => {
       wires.get(node)?.failures.push(new SystemFailure(e.kind, `${node}: ${e.api} ${e.site}: it escapes tear's network (only fetch reaches the system's nodes and fake services)`));
     };
